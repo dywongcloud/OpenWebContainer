@@ -133,7 +133,7 @@ async function handlePreview(request, url, requesterId) {
     }
     if (unavailable) return unavailable;
     if (lastError instanceof GatewayError) {
-      return textResponse(lastError.status, lastError.message);
+      return gatewayFailure(request, lastError);
     }
     return textResponse(
       502,
@@ -141,7 +141,7 @@ async function handlePreview(request, url, requesterId) {
     );
   } catch (error) {
     if (error instanceof GatewayError) {
-      return textResponse(error.status, error.message);
+      return gatewayFailure(request, error);
     }
     return textResponse(502, 'Preview failed: ' + (error && error.message ? error.message : String(error)));
   }
@@ -261,6 +261,32 @@ function responseFromReply(reply, port, tab) {
     statusText: String(reply.statusText || '').replace(/[^\x20-\x7e]/g, '').trim(),
     headers,
   });
+}
+
+/**
+ * What a document request gets when the server did not answer in time. A development server compiles
+ * a page the first time it is asked for -- many minutes in the container for a Next.js app -- so a
+ * bare 504 is the wrong answer to a page that will be ready later: this one asks again by itself.
+ * Only a navigation can use it; any other request keeps the plain 504.
+ */
+function waitingResponse(message) {
+  const body = '<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="3">' +
+    '<title>Waiting for the server</title>' +
+    '<body style="font:16px system-ui,sans-serif;margin:2rem;line-height:1.5">' +
+    '<h1 style="font-size:1.25rem">Still waiting for the server in the container</h1>' +
+    '<p>It has not answered yet (' + message.replace(/[<&]/g, '') + ') A development server compiles a page the first ' +
+    'time it is asked for, which can take many minutes here. This page asks again every few seconds.</p>';
+  return new Response(body, {
+    status: 504,
+    headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' },
+  });
+}
+
+/** A timeout of a page navigation waits and asks again; every other failure is the plain answer it always was. */
+function gatewayFailure(request, error) {
+  const navigation = request.mode === 'navigate' || request.destination === 'document';
+  if (navigation && error.status === 504 && /timed out/.test(error.message)) return waitingResponse(error.message);
+  return textResponse(error.status, error.message);
 }
 
 function textResponse(status, message) {
