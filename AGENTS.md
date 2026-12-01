@@ -161,6 +161,13 @@
   any other use of a font function is a build error as in SWC. After editing it run
   `node scripts/build-napi-guest.mjs` (the guest module is generated and tracked).
 
+- Minor gaps the last review (wf_25c9d17c-058: 11 confirmed, all low or medium and fixed or documented except these)
+  left open: a direct `eval` inside a for-of head that holds an await is not routed through `__owcLowerEval`; a
+  block-level `async function` declaration is var-hoisted (Annex B) once lowered; a subclass of `fs.ReadStream` or
+  `WriteStream` that overrides `_read`/`_write` is shadowed by the instance's own options-based methods (`close`
+  is on the prototype and can be overridden); `new AsyncFunction(...)` built from a lowered function's constructor
+  throws. The preview gateway answers a document request after 25 s with a self-refreshing page (`owc-sw.js`).
+
 - **Status, only what was witnessed** (details in the commit bodies). Harness app, non-stock config, JIT source
   import: default `next build` with no flag exits 0 with a `Route (app)` table (2963 s), `next start` on that output
   serves `/` 200 and `/nope` 404. Stock `create-next-app --yes` scaffold (`cacheComponents: true`), JIT source import in
