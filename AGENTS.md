@@ -215,4 +215,5 @@
   Tailwind utilities not applied, Fast Refresh's WebSocket to `/_next/hmr` fails). A test page's root-relative files and links
   (`/root.css`, `/root.js`, `/about`, `/contact`) worked in real Chrome with the final worker; a root-relative LINK to a 70 s
   page, history navigation and a remapped waiting page were checked in the vm harness only. Build in a browser: it FAILS at static generation with the stock config (see known-limitations: three runs, 5 and 1 workers, every page over
-  Next's 60 s `staticPageGenerationTimeout`); start in a browser was not run. Not witnessed: Tailwind output under webpack. Do not claim more.
+  Next's 60 s `staticPageGenerationTimeout`) and PASSES with `experimental.cpus: 1` + `staticPageGenerationTimeout: 1800` (route table, ~92 min,
+  warm cache); `npm start` of it rendered the page in the preview in ~3 min (hydrated, 0 failed resources). Not witnessed: Tailwind output under webpack. Do not claim more.
