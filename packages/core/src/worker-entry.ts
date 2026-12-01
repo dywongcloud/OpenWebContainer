@@ -1,6 +1,8 @@
 import { SpawnPayload, WorkerMessage, WorkerRequestMessage, WorkerResponse, WorkerResponseMessage } from 'worker-code';
 import { OpenWebContainer } from './container';
 import { Process, ProcessEvent } from './process';
+import { setAsyncLowerer } from './process/executors/node/runtime/async-lowering';
+import { createBabelLowerer } from './process/executors/node/runtime/babel-lowerer';
 
 let container: OpenWebContainer;
 const processOutputs = new Map<number, string[]>();
@@ -13,6 +15,15 @@ self.onmessage = async function (e: MessageEvent<WorkerMessage>) {
     switch (type) {
         case 'initialize':
             let { payload } = e.data;
+            // The Next.js runtime keeps request state in an AsyncLocalStorage, which survives an await only in
+            // lowered code: the guest lowers the modules of a Next process (see async-lowering.ts).
+            // A module the lowering cannot handle runs as written; say so, because the Next.js runtime loses its
+            // request state at the first await of such a module.
+            if (payload.asyncLowering !== false) {
+                setAsyncLowerer(createBabelLowerer(), (file, reason) => {
+                    console.warn('[open-web-container] async lowering skipped ' + file + ': ' + reason);
+                });
+            }
             // Initialize container when worker starts
             container = new OpenWebContainer({ debug: payload.debug,
                 guestBudgetMs: payload.guestBudgetMs,

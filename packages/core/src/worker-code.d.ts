@@ -37,6 +37,8 @@ export interface WorkerInitOptions {
     debug?: boolean;
     memoryLimit?: number;
     guestBudgetMs?: number;
+    /** false leaves async functions as written (see setAsyncLowerer); the default lowers the Next.js runtime's. */
+    asyncLowering?: boolean;
 }
 export interface HttpRequestPayload {
     id: string;

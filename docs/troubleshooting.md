@@ -24,6 +24,15 @@ The command works when it is given a project name and `--yes`. On the live `:517
 
 A full install without `--skip-install` runs `next typegen` as a child after npm installs dependencies; see [A guest that runs away](#a-guest-that-runs-away) for the 30000 ms uninterrupted-execution budget that bounds a child on the single host thread.
 
+## `npm run dev`, `npm run build` and `npm start` of a create-next-app project
+
+`next dev` and `next build` of Next 16 print `OpenWebContainer: Next.js 16 defaults to Turbopack, which needs native bindings this container cannot load; running with --webpack` and run on webpack. If you see `▲ Next.js 16.4.6 (Turbopack)` followed by `ERR_OWC_SWC_NATIVE_UNAVAILABLE` at `createProject`, the page is served by a worker bundle built before that default existed: rebuild both steps in `packages/core` from one revision (`pnpm install`, then `pnpm build`), run `tsc` in `packages/api`, and restart Vite with `--force`. `npm rn dev` is not an npm command; the script runs as `npm run dev`.
+
+- The first request of `next dev` compiles the page and takes tens of minutes (about 17 on an 11-core host at load 20-50); later requests take about two minutes in the guest. `next build` of the same scaffold took about 24 minutes to compile. A terminal that prints nothing for a long stretch is compiling: see [A guest that runs away](#a-guest-that-runs-away) for what a single guest stretch may take.
+- `Error: Route "/": Next.js encountered the unstable value Date.now() while prerendering` in the dev log comes from the development validation render of a project with `cacheComponents: true` (the create-next-app default of Next 16.4); the page itself is served with status 200. Real Node does not print it; this container does, and the cause is not found.
+- A `next/font/google` font is fetched from `fonts.googleapis.com` and `fonts.gstatic.com` by the worker: a blocked or offline page prints `getaddrinfo ENOTFOUND` and `Retrying 1/3...`, and falls back to a system font in `next dev`.
+- `cd my-app && npm run dev` shows the server's output while it runs; a typed line such as `a; b` or `a && b` writes each step as it runs (before, nothing appeared until the first command ended).
+
 ## A shared Chrome window taken by another lane
 
 The browser used for live measurements is one headful window per project root, leased across lanes. A `browser`/`chrome` call takes the lease and **waits for the holder**; it never kills or reuses another agent's window, and the window closes after 15 minutes with no holder or waiter. If a measurement appears stuck, it is usually waiting on that lease. Do not call `browser_reset` on someone else's window — it closes it and gives up their lease. Use a distinct session and wait.

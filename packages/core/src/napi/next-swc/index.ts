@@ -29,6 +29,8 @@
  * parse failure and answers null. Everything else outside these implemented paths throws a named
  * ERR_OWC_SWC_NATIVE_UNAVAILABLE rather than reporting a success it did not produce.
  */
+import { createNextFontPlugin, fontLoadersOf, mentionsFontLoader } from './next-font';
+
 const UNAVAILABLE = 'ERR_OWC_SWC_NATIVE_UNAVAILABLE';
 
 function unavailable(name: string): never {
@@ -88,6 +90,7 @@ interface BabelTransformOptions {
     presets: unknown[];
     configFile: false;
     babelrc: false;
+    plugins?: unknown[];
     sourceType: 'module' | 'script' | 'unambiguous';
     sourceMaps: boolean | 'inline';
     sourceFileName?: string;
@@ -425,7 +428,16 @@ function transformResult(
     if (!host || !host.babel || typeof host.babel.transform !== 'function') {
         return unavailable('transform without the Babel host capability');
     }
-    const output = host.babel.transform(src, babelOptionsOf(options, isModule));
+    const babelOptions = babelOptionsOf(options, isModule);
+    // SWC's next_font pass: font calls become stylesheet imports for next-font-loader
+    const fonts = fontLoadersOf(options.fontLoaders);
+    if (fonts.loaders.length > 0 && mentionsFontLoader(src, fonts.loaders)) {
+        babelOptions.plugins = [createNextFontPlugin({
+            loaders: fonts.loaders,
+            relativeFilePathFromRoot: fonts.relativeFilePathFromRoot !== undefined ? fonts.relativeFilePathFromRoot : babelOptions.filename
+        })];
+    }
+    const output = host.babel.transform(src, babelOptions);
     if (!output || typeof output.code !== 'string') {
         return unavailable('transform whose Babel output has no code');
     }

@@ -6,12 +6,16 @@ import { CapabilityEnvelope } from './capabilities/types';
 import type { MaybeAsync } from './capabilities/dispatch';
 import { installWasmBridge } from './wasm-host';
 
+import { getAsyncLowering } from './async-lowering';
+
 export interface HostBridgeDeps {
     fileSystem: IFileSystem;
     resolver: NodeResolver;
     pid: number;
     argv: string[];
     env: Record<string, string>;
+    /** Whether this process compiles its modules with their async functions lowered (see async-lowering). */
+    lowerAsync?: boolean;
     /**
      * Publishes the environment the guest has made its own back to the host, so a child this process
      * spawns inherits it: `process.env.X = v` at run time is a change to this process's environment,
@@ -98,6 +102,13 @@ const RANDOM_CHUNK = 65536;
  */
 export function installHostBridge(context: QuickJSContext, deps: HostBridgeDeps): QuickJSHandle {
     const host = context.newObject();
+    const errorMessage = (error: QuickJSHandle): string => {
+        const handle = context.getProp(error, 'message');
+        const message = context.typeof(handle) === 'string' ? context.getString(handle) : '';
+        handle.dispose();
+        return message;
+    };
+    const lowersHere = deps.lowerAsync === true;
     const define = (name: string, impl: (...args: QuickJSHandle[]) => QuickJSHandle) => {
         const fn = context.newFunction(name, (...args: QuickJSHandle[]) => {
             deps.onHostCall?.();
@@ -342,11 +353,20 @@ export function installHostBridge(context: QuickJSContext, deps: HostBridgeDeps)
         /* A `.ts` is compiled as the source Node compiles: its types are erased first, in require()
            as in import. Every other name is compiled exactly as it was written. */
         const body = deps.resolver.stripTypes(text(src), name);
-        const result = context.evalCode(
-            '(function (exports, require, module, __filename, __dirname) {' + body + '\n})',
-            name,
-            { type: 'global' }
-        );
+        const wrapped = '(function (exports, require, module, __filename, __dirname) {' + body + '\n})';
+        const lowering = lowersHere ? getAsyncLowering() : undefined;
+        const lowered = lowering === undefined ? wrapped : lowering.lowerModule(wrapped, name);
+        let result = context.evalCode(lowered, name, { type: 'global' });
+        if (result.error && lowered !== wrapped) {
+            /* The engine refused the lowered text: run the module as it was written, which keeps the
+               module working and only costs the context its await continuations -- and say so, because
+               one such module on the path of a request is where the request's state is lost. A module the
+               engine refuses as it was written too is not the lowering's: the guest rewrites it and asks again. */
+            const reason = errorMessage(result.error);
+            result.error.dispose();
+            result = context.evalCode(wrapped, name, { type: 'global' });
+            if (!result.error) lowering?.refused(wrapped, name, reason);
+        }
         if (result.error) {
             const messageHandle = context.getProp(result.error, 'message');
             const message = context.typeof(messageHandle) === 'string' ? context.getString(messageHandle) : '';
@@ -365,7 +385,16 @@ export function installHostBridge(context: QuickJSContext, deps: HostBridgeDeps)
      * `/internal/legacy-cli.mjs`. Returns the function, or the compile failure's message as a string.
      */
     define('compileFunction', (src, file) => {
-        const result = context.evalCode(text(src), text(file), { type: 'global' });
+        const source = text(src);
+        const lowering = lowersHere ? getAsyncLowering() : undefined;
+        const lowered = lowering === undefined ? source : lowering.lowerModule(source, text(file));
+        let result = context.evalCode(lowered, text(file), { type: 'global' });
+        if (result.error && lowered !== source) {
+            const reason = errorMessage(result.error);
+            result.error.dispose();
+            result = context.evalCode(source, text(file), { type: 'global' });
+            if (!result.error) lowering?.refused(source, text(file), reason);
+        }
         if (result.error) {
             const messageHandle = context.getProp(result.error, 'message');
             const message = context.typeof(messageHandle) === 'string' ? context.getString(messageHandle) : '';
@@ -374,6 +403,13 @@ export function installHostBridge(context: QuickJSContext, deps: HostBridgeDeps)
             return context.newString(message);
         }
         return result.value;
+    });
+    /* A direct `eval(code)` in a lowered module asks for its code here first, so an async function
+       built from a string keeps its await continuations the way a module's do. */
+    define('lowerEval', (code) => {
+        const source = text(code);
+        const lowering = lowersHere ? getAsyncLowering() : undefined;
+        return context.newString(lowering === undefined ? source : lowering.lowerEval(source));
     });
     define('esmLoad', (file, token) => context.newString(deps.loadEsm(text(file), context.getNumber(token))));
     /* Module customization hooks: the guest has just been given a resolve hook, a load hook or both,

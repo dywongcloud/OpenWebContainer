@@ -4,6 +4,8 @@ export interface ContainerOptions {
     memoryLimit?: number;
     coep?: 'require-corp' | 'credentialless' | 'none';
     guestBudgetMs?: number;
+    /** false leaves async functions as written; the default lowers those of the Next.js runtime so request state survives an await. */
+    asyncLowering?: boolean;
     onServerListen?: (port: number) => void;
     onServerClose?: (port: number) => void;
 }

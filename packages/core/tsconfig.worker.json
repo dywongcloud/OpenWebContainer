@@ -1,0 +1,8 @@
+{
+    // The worker bundle carries Babel, whose files use import attributes that tsup's swc pass (switched
+    // on by emitDecoratorMetadata) cannot read. Core declares no decorators, so that pass has nothing to do.
+    "extends": "./tsconfig.json",
+    "compilerOptions": {
+        "emitDecoratorMetadata": false
+    }
+}

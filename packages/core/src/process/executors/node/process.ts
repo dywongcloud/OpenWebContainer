@@ -1103,6 +1103,11 @@ const REJECTION_TRACKER_SRC = String.raw`
         reason: undefined,
         rejected: false,
         handled: false,
+        /* The promise itself, kept only from the moment it rejects until a handler takes the rejection
+           over: the engine's weak map keeps a value alive for as long as the map lives, so a cell that
+           pointed back at its own key kept every promise this runtime ever built -- every await of
+           lowered code builds several -- in memory for good. A promise that is not rejected has no
+           use for the pointer: the rejection events are the only readers of it. */
         promise: null,
         /* the domain the rejection belongs to, filled in when the promise rejects and not when it
            is built: host node 24.15 hands a rejection to the domain that is active at the moment
@@ -1114,6 +1119,9 @@ const REJECTION_TRACKER_SRC = String.raw`
            another goes to the second. */
         domain: null
       };
+      /* the promise under construction, once its constructor has returned: the resolver closures below
+         run before that when the executor rejects at once, and the constructor finishes the job then */
+      var self = null;
       super(function (resolve, reject) {
         var wrapped = function (reason) {
           /* one rejection per promise: a resolver that rejects and then throws, or a rejection
@@ -1121,6 +1129,7 @@ const REJECTION_TRACKER_SRC = String.raw`
           if (cell.rejected) return;
           cell.rejected = true;
           cell.reason = reason;
+          cell.promise = self;
           var at = globalThis.process;
           cell.domain = at !== undefined && at !== null && at.domain !== undefined && at.domain !== null
             ? at.domain
@@ -1159,6 +1168,7 @@ const REJECTION_TRACKER_SRC = String.raw`
           if (inner.rejected) {
             cell.rejected = true;
             cell.reason = inner.reason;
+            cell.promise = self;
             cell.domain = inner.domain;
             WATCHED.push(cell);
             return;
@@ -1170,6 +1180,7 @@ const REJECTION_TRACKER_SRC = String.raw`
               if (cell.rejected) return;
               cell.rejected = true;
               cell.reason = reason;
+              cell.promise = self;
               cell.domain = inner.domain;
               WATCHED.push(cell);
             });
@@ -1182,7 +1193,8 @@ const REJECTION_TRACKER_SRC = String.raw`
         }
       });
       CELLS.set(this, cell);
-      cell.promise = this;
+      self = this;
+      if (cell.rejected) cell.promise = this;
     }
   }
 
@@ -1207,6 +1219,7 @@ const REJECTION_TRACKER_SRC = String.raw`
            the report, is answered with nothing at all -- measured on host node 24.15. */
         if (cell.rejected && !cell.handled && cell.unhandled) HANDLED_LATE.push(cell.promise);
         cell.handled = true;
+        cell.promise = null;
       }
     }
     /* process.exit() ends the process where it is called, and node runs nothing after it. Here it
@@ -1293,6 +1306,7 @@ const REJECTION_TRACKER_SRC = String.raw`
     var found = [];
     for (var i = 0; i < WATCHED.length; i++) {
       if (!WATCHED[i].handled) found.push(WATCHED[i]);
+      else WATCHED[i].promise = null;   // a handler already took this rejection: nothing will ask for the promise
     }
     WATCHED = [];
     if (found.length === 0) return '';
@@ -2739,6 +2753,58 @@ export class NodeProcess extends Process {
         return found;
     }
 
+    /**
+     * Next 16's `next dev` and `next build` default to Turbopack, whose project API lives in a native
+     * addon this guest cannot load: `createProject` answers ERR_OWC_SWC_NATIVE_UNAVAILABLE, and Next's
+     * own message for a platform without native bindings is "Use the --webpack flag instead". When
+     * the command line names no bundler, this names webpack, visibly, as that message asks; an
+     * explicit --turbopack / --turbo / --rspack, or a bundler variable in the environment, is left
+     * alone and meets the honest refusal. Next older than 16 defaults to webpack and has no flag.
+     */
+    private defaultNextBundler(entryPath: string | undefined, args: string[]): string[] {
+        if (entryPath === undefined) return args;
+        let nextDir: string | undefined;
+        const m = /^(.*\/node_modules\/next)\/dist\/bin\/next$/.exec(entryPath);
+        if (m) nextDir = m[1];
+        else {
+            const b = /^(.*\/node_modules)\/\.bin\/next$/.exec(entryPath);
+            if (b) nextDir = b[1] + '/next';
+        }
+        if (nextDir === undefined) return args;
+        const command = args.find((a) => !a.startsWith('-'));
+        if (command !== 'dev' && command !== 'build') return args;
+        if (args.some((a) => /^--(webpack|turbopack|turbo|rspack)(=|$)/.test(a))) return args;
+        for (const name of ['TURBOPACK', 'IS_TURBOPACK_TEST', 'NEXT_RSPACK', 'NEXT_TEST_USE_RSPACK', 'IS_WEBPACK_TEST']) {
+            if (this.env.get(name)) return args;
+        }
+        let major = 0;
+        try {
+            const text = this.fileSystem.readFile(nextDir + '/package.json');
+            const meta = text === undefined ? undefined : (JSON.parse(text) as { name?: string; version?: string });
+            if (meta?.name === 'next') major = parseInt(String(meta.version ?? '0'), 10) || 0;
+        } catch { /* an unreadable package.json is not a Next to steer */ }
+        if (major < 16) return args;
+        this.emitGuestOutput({ stderr: 'OpenWebContainer: Next.js ' + major + ' defaults to Turbopack, which needs native bindings this container cannot load; running with --webpack (pass --turbopack to opt out).\n' });
+        return [...args, '--webpack'];
+    }
+
+    /**
+     * Whether this process's modules are compiled with their async functions lowered (see
+     * async-lowering): a process of the Next.js runtime keeps request-scoped state in an
+     * AsyncLocalStorage, which only survives an await in lowered code. Other processes compile
+     * as written, because lowering also changes how a rejected promise nobody handles is
+     * reported. The decision is made per process from its entry, so a program the Next.js runtime
+     * starts (npm, git) does not inherit it; `OWC_ASYNC_LOWERING=1` or `=0` in the environment
+     * the process was started with decides it either way.
+     */
+    private lowersAsync(entryPath: string | undefined): boolean {
+        const set = this.env.get('OWC_ASYNC_LOWERING');
+        if (set === '0') return false;
+        if (set === '1') return true;
+        // the Next.js CLI is reached by its real file or by the link npm makes in node_modules/.bin
+        return entryPath !== undefined && /\/node_modules\/(?:next\/dist\/|\.bin\/next$)/.test(entryPath);
+    }
+
     private resolveEntry(): string {
         return this.resolvePath(this.executablePath);
     }
@@ -2775,7 +2841,7 @@ export class NodeProcess extends Process {
         this.context = context;
 
         const argv = entryPath !== undefined
-            ? ['/usr/local/bin/node', entryPath, ...this.args]
+            ? ['/usr/local/bin/node', entryPath, ...this.defaultNextBundler(entryPath, this.args)]
             : ['/usr/local/bin/node', ...this.args];
         const host = installHostBridge(context, {
             fileSystem: this.fileSystem,
@@ -2783,6 +2849,7 @@ export class NodeProcess extends Process {
             pid: this.pid,
             argv,
             env: Object.fromEntries(this.env),
+            lowerAsync: this.lowersAsync(entryPath),
             /* The guest's `process.env.X = v` lands back here, so a child this process spawns is
                handed the environment its parent has at that moment and not the one it booted with. */
             setEnv: (json) => { this.env = new Map(Object.entries(JSON.parse(json) as Record<string, string>)); },

@@ -859,6 +859,12 @@ export class ShellProcess extends Process {
            and the status it named is the one the line ends with. */
         const trap = this.shell.runExitTrap();
         if (trap.exited) this.rememberStopped(trap.status);
+        if (this.liveChildOutput) {
+            // the line had a child, so what the loop would add is not written: the trap's own output is, here
+            if (trap.stdout) this.emitOutput(trap.stdout);
+            if (trap.stderr) this.emitError(trap.stderr);
+            return { stdout: result.stdout, stderr: result.stderr, exitCode: trap.exited ? trap.status : result.exitCode };
+        }
         return {
             stdout: result.stdout + trap.stdout,
             stderr: result.stderr + trap.stderr,
@@ -936,9 +942,23 @@ export class ShellProcess extends Process {
                of its list, and a host runs no ERR trap for a command in that place -- see
                `executeFragment`. */
             const operand = next !== undefined && next.op !== null && next.op !== ';';
-            const stage = await this.runStep(step.text, step.op === '|' ? piped : (i === 0 ? this.lineInput : null), operand);
+            /* A command a child runs, whose output no step after it reads, writes to the screen -- or to the
+               caller's pipe -- as it runs: `cd app && npm run dev` shows the server's output while it is up,
+               and not when it is over. Only a step whose output a pipe takes is read back. */
+            const live = !(next !== undefined && next.op === '|');
+            if (live && !this.streamsSteps() && this.isChildStep(step.text)) {
+                // what the steps before it collected is written first, so the screen shows the line in the order it ran
+                if (stdout) { this.emitOutput(stdout); stdout = ''; }
+                if (stderr) { this.emitError(stderr); stderr = ''; }
+            }
+            const stage = await this.runStep(step.text, step.op === '|' ? piped : (i === 0 ? this.lineInput : null), operand, live);
             exitCode = stage.exitCode;
-            if (next !== undefined && next.op === '|') {
+            if (stage.wrote === true) {
+                /* the child wrote its own output as it ran: what the step returns is a copy, and the line has
+                   nothing left for the loop that typed it to write */
+                this.liveChildOutput = true;
+                piped = '';
+            } else if (next !== undefined && next.op === '|') {
                 piped = stage.stdout;
                 stderr += stage.stderr;
             } else if (this.streamsSteps()) {
@@ -962,6 +982,14 @@ export class ShellProcess extends Process {
                busy.js; echo b'` prints no `b` when its timeout ends inside the busy one. */
             if (this.deadlineReached()) break;
         }
+        if (this.liveChildOutput && (stdout !== '' || stderr !== '')) {
+            /* A child of the line wrote its own output, and the loop that typed the line writes nothing of
+               a line that had one: what the steps after the last child collected is written here. */
+            if (stdout) this.emitOutput(stdout);
+            if (stderr) this.emitError(stderr);
+            stdout = '';
+            stderr = '';
+        }
         return { stdout, stderr, exitCode };
     }
 
@@ -980,7 +1008,15 @@ export class ShellProcess extends Process {
      * before it wrote on its stdin, and its own output is read back rather than written to the
      * terminal, so a pipe takes it. Every other step is the engine's.
      */
-    private async runStep(text: string, input: string | null, operand = false): Promise<ShellCommandResult> {
+    /** Whether a step is a command only a child process can run: see runStep. */
+    private isChildStep(text: string): boolean {
+        const words = splitCommandLine(text);
+        if (words.length === 0) return false;
+        const command = spawnedAs(words[0]);
+        return this.resolvePathShim(command) !== undefined || this.shell.isSpawnedCommand(command);
+    }
+
+    private async runStep(text: string, input: string | null, operand = false, live = false): Promise<ShellCommandResult & { wrote?: boolean }> {
         const words = splitCommandLine(text);
         if (words.length === 0) return { stdout: '', stderr: '', exitCode: 0 };
         const [head, ...args] = words;
@@ -994,10 +1030,10 @@ export class ShellProcess extends Process {
             const shimArgs = pathShim.interpreter === undefined ? args : [pathShim.path, ...args];
             const run = await this.spawnChild(
                 pathShim.interpreter ?? pathShim.path, shimArgs, env,
-                this.shell.getWorkingDirectory(), { stdin: input ?? undefined, silent: true }
+                this.shell.getWorkingDirectory(), { stdin: input ?? undefined, silent: !live }
             );
             this.shell.noteChildStatus(run.exitCode);
-            return run;
+            return live ? { ...run, wrote: true } : run;
         }
         if (this.shell.isSpawnedCommand(command)) {
             const env = Object.fromEntries(this.env);
@@ -1005,13 +1041,13 @@ export class ShellProcess extends Process {
             if (input !== null) env.OWC_STDIN = 'pipe';
             const run = await this.spawnChild(command, args, env, this.shell.getWorkingDirectory(), {
                 stdin: input ?? undefined,
-                silent: true
+                silent: !live
             });
             /* A child runs beside the script engine, never through it, so the engine's own `$?` is
                still the one the line before this one left: without this, `node -e 'process.exit(3)';
                echo $?` prints 0, where a host shell prints 3. */
             this.shell.noteChildStatus(run.exitCode);
-            return run;
+            return live ? { ...run, wrote: true } : run;
         }
         /* A step is a fragment of the line and not the shell's exit, so the EXIT trap is not run at
            the end of one: see `exitTrapPending` and `executeCommand`. */

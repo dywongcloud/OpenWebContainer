@@ -457,6 +457,16 @@ BF['http'] = function () {
     this._hdr[String(name).toLowerCase()] = { name: String(name), value: value };
     return this;
   };
+  /* node 18.3+: adds a value to a header that may already be set, keeping the earlier ones as an array */
+  OutgoingMessage.prototype.appendHeader = function appendHeader(name, value) {
+    if (this._headSent) throw httpError(Error, 'ERR_HTTP_HEADERS_SENT', 'Cannot append headers after they are sent to the client');
+    validateHeaderName(name);
+    if (value === undefined) throw httpError(TypeError, 'ERR_HTTP_INVALID_HEADER_VALUE', 'Invalid value "undefined" for header "' + name + '"');
+    var entry = this._hdr[String(name).toLowerCase()];
+    if (entry === undefined) return this.setHeader(name, value);
+    entry.value = (Array.isArray(entry.value) ? entry.value : [entry.value]).concat(value);
+    return this;
+  };
   OutgoingMessage.prototype.getHeader = function getHeader(name) {
     var entry = this._hdr[String(name).toLowerCase()];
     return entry ? entry.value : undefined;

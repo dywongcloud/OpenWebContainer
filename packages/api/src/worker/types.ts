@@ -34,6 +34,7 @@ export interface WorkerInitOptions {
     memoryLimit?: number;
     coep?: 'require-corp' | 'credentialless' | 'none';
     guestBudgetMs?: number;
+    asyncLowering?: boolean;
 }
 
 export interface HttpRequestPayload {

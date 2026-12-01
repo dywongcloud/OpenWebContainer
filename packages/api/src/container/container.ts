@@ -47,7 +47,8 @@ export class ContainerManager {
                 debug: this.options.debug,
                 memoryLimit: this.options.memoryLimit,
                 coep: this.options.coep,
-                guestBudgetMs: this.options.guestBudgetMs
+                guestBudgetMs: this.options.guestBudgetMs,
+                asyncLowering: this.options.asyncLowering
             });
 
             // Set up worker message handlers

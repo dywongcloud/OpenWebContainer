@@ -128,6 +128,8 @@ await core.dispose();                // async dispose(): Promise<void>
 
 `SpawnOptions` (`:40-47`): `cwd?`, `env?`, `pid?`, `beforeStart?`.
 
+`setAsyncLowerer(lowerer?, onSkip?, onModule?)` (`packages/core/src/process/executors/node/runtime/async-lowering.ts`, exported from `@open-web-container/core`) turns async lowering on for the container of the worker it runs in, with a synchronous source transform `(script, file) => string`, or off with `undefined`. The playground's worker turns it on with Babel (`babel-lowerer.ts`). `onSkip(file, reason)` hears of every file the lowering could not handle and of every lowered text the engine refused, and `onModule(file, outcome)` of what became of each module and `eval` that holds async code (`lowered`, `unchanged`, `denied`, `oversize`, `skipped`). Which processes are lowered is decided per process by its entry: the Next.js CLI (`node_modules/next/dist/**` or `node_modules/.bin/next`) and the processes it forks, unless its environment says `OWC_ASYNC_LOWERING=0`; any other entry only with `OWC_ASYNC_LOWERING=1`. Why, and what it changes, is in [known limitations](known-limitations.md#nextjs-16-runs-on-webpack-with-its-async-code-lowered).
+
 ### Files and directories (synchronous)
 
 | Method | Signature |
@@ -191,7 +193,7 @@ const container = new ContainerManager();          // constructor(options: Conta
 await container.waitForReady();                     // waitForReady(): Promise<void>
 ```
 
-`api.ContainerOptions` (`packages/api/src/container/types.ts`): `debug?`, `maxProcesses?`, `memoryLimit?`, `coep?: 'require-corp' | 'credentialless' | 'none'`, `onServerListen?`, `onServerClose?`. Defaults (`container.ts:19-26`): `debug=false`, `maxProcesses=10`, `memoryLimit=512 * 1024 * 1024`, `coep='none'`. `WorkerBridge` fixes `coep` at first boot.
+`api.ContainerOptions` (`packages/api/src/container/types.ts`): `debug?`, `maxProcesses?`, `memoryLimit?`, `coep?: 'require-corp' | 'credentialless' | 'none'`, `asyncLowering?: boolean` (`false` leaves every async function as written, so a Next.js server loses its request state at the first `await`), `onServerListen?`, `onServerClose?`. Defaults (`container.ts:19-26`): `debug=false`, `maxProcesses=10`, `memoryLimit=512 * 1024 * 1024`, `coep='none'`. `WorkerBridge` fixes `coep` at first boot.
 
 `ProcessOptions` (`packages/api/src/process/types.ts`): `cwd?`, `env?`.
 

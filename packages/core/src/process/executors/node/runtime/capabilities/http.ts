@@ -5,7 +5,12 @@ import { base64ToBytes, bytesToBase64, notifyGuestServer } from '../../../../../
 const TRANSPORT_HEADERS = new Set(['host', 'connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'content-length', 'upgrade', 'te', 'trailer', 'expect']);
 
 /** Upper bound for one external request, from start to the last body byte. */
-const FETCH_TIMEOUT_MS = 30000;
+/* The host answers a guest request on the thread the guest runs on, so a guest that computes for a while
+   without yielding holds the answer back by as long as it computes, and a short limit here turned a request
+   made at the start of a Next.js compile -- whose Babel transforms hold the thread for tens of seconds -- into
+   "timed out after 30000 ms" with the response already waiting. This is the limit undici gives a host Node's
+   fetch (headersTimeout and bodyTimeout, 300 s); node:http and node:https have none of their own. */
+const FETCH_TIMEOUT_MS = 300000;
 
 interface FetchArgs {
     url: string;

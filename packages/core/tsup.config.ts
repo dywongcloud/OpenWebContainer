@@ -1,5 +1,36 @@
 import { defineConfig } from 'tsup';
 import fs from'fs';
+import path from 'path';
+
+/* Babel carries the async lowering the guest needs (see async-lowering.ts). It is written for Node:
+   it imports node builtins it never reaches with configFile and babelrc off, and it reads
+   process.env / process.versions while it picks targets. The worker is a browser bundle, so those
+   builtins resolve to inert stand-ins and `process` is given to the files of Babel's import graph --
+   and ONLY to those: an alias or a global `process` would reach the rest of the bundle too (the
+   readable-stream copy under @zenfs/core requires the `process` polyfill package and must keep it),
+   and would make the code around it believe it runs in Node. */
+const STUBS = path.resolve('scripts/browser-stubs');
+const NODE_BUILTINS = ['fs', 'path', 'url', 'module', 'os', 'util', 'assert', 'crypto', 'process', 'v8', 'vm', 'worker_threads', 'child_process'];
+const babelBrowserShims = {
+    name: 'babel-browser-shims',
+    setup(build: any) {
+        const zone = new Set<string>();
+        build.onResolve({ filter: /.*/ }, async (args: any) => {
+            if (args.pluginData === 'babel-browser-shims' || args.kind === 'entry-point') return undefined;
+            const inZone = /babel-lowerer\.[tj]s$/.test(args.importer) || zone.has(args.importer);
+            if (!inZone) return undefined;
+            if (NODE_BUILTINS.indexOf(args.path.replace(/^node:/, '')) >= 0) return { path: path.join(STUBS, 'node-builtins.mjs') };
+            const resolved = await build.resolve(args.path, { importer: args.importer, resolveDir: args.resolveDir, kind: args.kind, pluginData: 'babel-browser-shims' });
+            if (resolved.errors.length === 0 && !resolved.external) zone.add(resolved.path);
+            return resolved.errors.length === 0 ? resolved : undefined;
+        });
+        build.onLoad({ filter: /\.(?:[cm]?js)$/ }, async (args: any) => {
+            if (!zone.has(args.path) || args.path.startsWith(STUBS)) return undefined;
+            const text = await fs.promises.readFile(args.path, 'utf8');
+            return { contents: 'import { process } from ' + JSON.stringify(path.join(STUBS, 'process-shim.mjs')) + ';\n' + text, loader: 'js', resolveDir: path.dirname(args.path) };
+        });
+    }
+};
 // Identify which build we're running using an environment variable
 const isWorkerBuild = process.env.BUILD_TARGET === 'worker';
 
@@ -19,6 +50,8 @@ if (isWorkerBuild) {
             bundle: true,
             sourcemap: true,
             outDir: 'dist',
+            tsconfig: 'tsconfig.worker.json',
+            esbuildPlugins: [babelBrowserShims],
             onSuccess: async () => {
                 const workerCode = fs.readFileSync('dist/worker.global.js', 'utf-8');
                 /* The guest snippets are joined into one IIFE. A bundle built

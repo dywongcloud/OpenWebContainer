@@ -41,6 +41,9 @@ var IO_LATER = [];
 /* The reserved host timer id the two queues wake on: never a timer-table id, which start at 1. */
 var TURN_TIMER = 0;
 var TURN_ARMED = false;
+/* The time the timer whose callback is running came due, while it runs: an immediate armed in that callback
+   is armed after the timers phase's own time, whatever the host clock reads. See scheduleImmediate. */
+var RUNNING_DUE = -Infinity;
 var startedAt = host.now();
 
 /*
@@ -287,6 +290,15 @@ function setCurrentFile(file) {
    resolves an import in it from the working directory, as Node resolves one there. */
 var REAL_FUNCTION = globalThis.Function;
 
+/* A direct eval in a module the host lowered is rewritten to eval(__owcLowerEval(code)): the host
+   lowers the async constructs in the code, and the engine compiles the result in the eval's own scope. */
+Object.defineProperty(globalThis, '__owcLowerEval', {
+  value: function __owcLowerEval(code) {
+    return typeof code === 'string' && typeof host.lowerEval === 'function' ? host.lowerEval(code) : code;
+  },
+  writable: true, configurable: true, enumerable: false
+});
+
 globalThis.Function = function Function() {
   var argc = arguments.length;
   var params = [];
@@ -307,9 +319,18 @@ globalThis.Function = function Function() {
     return fn;
   }
   if (CURRENT_FILE === '') {
-    /* No module is running -- an ES module body, a -e script's top level, a REPL line -- so the
-       engine compiles the body itself and resolves an import in it from the working directory, as
-       Node resolves one there. A body the engine refuses is still given the compatibility rewrite's
+    /* No module is running -- an ES module body, a -e script's top level, a REPL line, or a turn after
+       the module that owns this call finished loading, which is when a template engine builds its
+       function at the first request -- so the engine compiles the body itself and resolves an import
+       in it from the working directory, as Node resolves one there. A process whose async functions
+       are lowered has this one lowered too, or it would lose the request state at its first await. */
+    if (typeof host.lowerEval === 'function') {
+      var lowered = host.lowerEval(src);
+      if (lowered !== src) {
+        try { return finish((0, eval)(lowered)); } catch (loweredErr) { /* the engine refused it: the body as written */ }
+      }
+    }
+    /* A body the engine refuses is still given the compatibility rewrite's
        second chance, the same one a module body gets: a for-of whose iterable holds a yield aborts
        the compile with 'stack underflow', and a package that builds one in an ES module (or inside
        a -e line) is as entitled to the hoist as a CommonJS module is. */
@@ -1258,7 +1279,13 @@ function scheduleImmediate(fn, args) {
     throw new TypeError('The "callback" argument must be of type function. Received ' + typeof fn);
   }
   var id = nextTimerId++;
-  timers[id] = { fn: fn, args: args, repeat: false, delay: 0, refed: true, ctx: captureAsyncContext(), immediate: true, at: host.now() };
+  /* An immediate armed by a timer's callback is armed after the moment that timer came due, whatever the host
+     clock reads when its timer fires: a host timer can fire a fraction of a millisecond before its time, and an
+     immediate stamped with that earlier reading would run ahead of a timer that came due with the first one. */
+  var armedAt = host.now();
+  if (RUNNING_DUE > armedAt) armedAt = RUNNING_DUE;
+  if (RUNNING_DUE > -Infinity && armedAt <= RUNNING_DUE) armedAt = RUNNING_DUE + 0.001;
+  timers[id] = { fn: fn, args: args, repeat: false, delay: 0, refed: true, ctx: captureAsyncContext(), immediate: true, at: armedAt };
   host.ref(1);
   IMMEDIATE_QUEUE.push(id);
   var handle = makeTimeout(id);
@@ -1389,6 +1416,9 @@ function makeTimeout(id) {
   };
   if (!(entry && entry.immediate)) {
     handle._idleTimeout = entry ? entry.delay : 1;
+    /* the loop time a node timer was armed at: Next.js reads it, and writes an earlier one onto the later
+       timers of a group so that the group expires together (app-render-scheduling.js) */
+    handle._idleStart = entry ? entry.at : host.now();
     handle.close = function () { clearTimer(id); return this; };
   }
   handle[Symbol.toPrimitive] = function () { return id; };
@@ -1411,6 +1441,7 @@ function refreshTimer(handle) {
     if (!spent || spent.immediate) return;
     t = spent;
     t.at = host.now();
+    handle._idleStart = t.at;
     t.refed = handle._owcRefed === true;
     timers[id] = t;
     if (t.refed) host.ref(1);
@@ -1421,6 +1452,7 @@ function refreshTimer(handle) {
   }
   if (t.immediate) return;
   t.at = host.now();
+  handle._idleStart = t.at;
   host.setTimer(id, t.delay);
 }
 
@@ -1488,16 +1520,25 @@ function fireTimer(id) {
     drainImmediatesUntil(Infinity);
     return;
   }
-  runTurnPhases(entry.at + entry.delay);
+  runTurnPhases(timerStartOf(entry) + entry.delay);
   if (!timers[id]) return;
   runTimerEntry(id);
+}
+
+/* when a timer was armed, or the earlier time something wrote onto it: how a group of timers is made to expire together */
+function timerStartOf(entry) {
+  var h = entry.handle;
+  var written = h && typeof h._idleStart === 'number' ? h._idleStart : entry.at;
+  return written < entry.at ? written : entry.at;
 }
 
 function runTimerEntry(id) {
   var t = timers[id];
   if (!t) return;
+  var firedDue = t.immediate ? -Infinity : timerStartOf(t) + t.delay;
   if (t.repeat) {
     t.at = host.now();
+    if (t.handle && t.handle._idleStart !== undefined) t.handle._idleStart = t.at;
     host.setTimer(id, t.delay);
   } else {
     delete timers[id];
@@ -1510,6 +1551,9 @@ function runTimerEntry(id) {
       t.handle._owcSpent = t;
     }
   }
+  var enclosingDue = RUNNING_DUE;
+  if (!t.immediate) RUNNING_DUE = firedDue;
+  try {
   runInAsyncContext(t.ctx, function () {
     /*
      * An immediate runs one domain deeper than a timer or a tick does when a domain is entered
@@ -1565,6 +1609,9 @@ function runTimerEntry(id) {
     }
     dom.exit();
   });
+  } finally {
+    RUNNING_DUE = enclosingDue;
+  }
 }
 
 /* a callback scheduled while a domain is active runs bound to it, so its errors reach the domain's 'error' listeners */

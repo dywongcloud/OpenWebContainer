@@ -3373,17 +3373,14 @@ BF.fs = function () {
   /* Node exports the classes createReadStream and createWriteStream answer with, and the two names
      they carried before, so a stream is an instance of all four. The prototype waits for the first
      stream, because the stream built-in is not loaded when this module is. */
-  function ReadStream() {}
-  function WriteStream() {}
-  var readStreamProto = false;
-  var writeStreamProto = false;
-
-  function streamProtoOf(Ctor, Base, ready) {
-    if (ready !== true) {
-      Ctor.prototype = Object.create(Base.prototype);
-      Ctor.prototype.constructor = Ctor;
-    }
-    return Ctor.prototype;
+  /* The classes are real constructors, as Node's are: a subclass the way graceful-fs writes one --
+     fs.WriteStream.apply(this, arguments) on an object made from a prototype of its own, which
+     webpack's file cache goes through -- initializes the object it is handed. Their prototype is
+     the object fs.WriteStream.prototype already names, linked to the stream class in place the
+     first time a stream is made (the stream built-in is not loaded when this module is), so a
+     prototype taken from it earlier reaches the stream class too. */
+  function linkStreamProto(Ctor, Base) {
+    if (Object.getPrototypeOf(Ctor.prototype) !== Base.prototype) Object.setPrototypeOf(Ctor.prototype, Base.prototype);
   }
 
   fs.ReadStream = ReadStream;
@@ -3391,8 +3388,10 @@ BF.fs = function () {
   fs.WriteStream = WriteStream;
   fs.FileWriteStream = WriteStream;
 
-  fs.createReadStream = function (p, opts) {
+  function ReadStream(p, opts) {
+    if (!(this instanceof ReadStream)) return new ReadStream(p, opts);
     var Readable = requireBuiltin('stream').Readable;
+    linkStreamProto(ReadStream, Readable);
     var Buf = requireBuiltin('buffer').Buffer;
     var options = typeof opts === 'string' ? { encoding: opts } : (opts || {});
     /*
@@ -3407,7 +3406,7 @@ BF.fs = function () {
     /* The stream's own path is the name the call was made with, as it is on the host, and so is the
        name in the ENOENT a stream over a name that is not there destroys itself with. */
     var given = pathName(p);
-    if (onFd !== null) return descriptorReadStream(onFd, options);
+    if (onFd !== null) return descriptorReadStream(this, onFd, options);
     var chunkSize = options.highWaterMark || 65536;
     /* Node validates the range when the stream is constructed, so a bad start or end throws before
        a chunk is ever read. */
@@ -3427,7 +3426,8 @@ BF.fs = function () {
     var bytes = null;
     var offset = 0;
     var wantsRead = false;
-    var stream = new Readable({
+    var stream = this;
+    Readable.call(stream, {
       highWaterMark: chunkSize,
       read: function () {
         /* Node's own stream answers no read before its open has run -- the open is a request of its
@@ -3483,9 +3483,11 @@ BF.fs = function () {
         stream.read(0);
       }, false);
     }, false);
-    Object.setPrototypeOf(stream, streamProtoOf(ReadStream, Readable, readStreamProto));
-    readStreamProto = true;
     return stream;
+  }
+
+  fs.createReadStream = function (p, opts) {
+    return new ReadStream(p, opts);
   };
 
   /*
@@ -3495,11 +3497,11 @@ BF.fs = function () {
    * on fd 0 is the process's standard input. A read that answers 0 is the end of it, as it is on a
    * pipe a host's stream is reading.
    */
-  function descriptorReadStream(fd, options) {
+  function descriptorReadStream(stream, fd, options) {
     var Readable = requireBuiltin('stream').Readable;
     var Buf = requireBuiltin('buffer').Buffer;
     var chunkSize = options.highWaterMark || 65536;
-    var stream = new Readable({
+    Readable.call(stream, {
       highWaterMark: chunkSize,
       read: function () {
         var buf = Buf.alloc(chunkSize);
@@ -3530,13 +3532,13 @@ BF.fs = function () {
         try { fs.closeSync(fd); } catch (err) { stream.destroy(err); }
       });
     }
-    Object.setPrototypeOf(stream, streamProtoOf(ReadStream, Readable, readStreamProto));
-    readStreamProto = true;
     return stream;
   }
 
-  fs.createWriteStream = function (p, opts) {
+  function WriteStream(p, opts) {
+    if (!(this instanceof WriteStream)) return new WriteStream(p, opts);
     var Writable = requireBuiltin('stream').Writable;
+    linkStreamProto(WriteStream, Writable);
     var options = typeof opts === 'string' ? { encoding: opts } : (opts || {});
     var file = toPathString(p);
     var flags = options.flags || 'w';
@@ -3561,7 +3563,8 @@ BF.fs = function () {
         callback(err);
       }
     }
-    var stream = new Writable({
+    var stream = this;
+    Writable.call(stream, {
       write: function (chunk, encoding, callback) {
         /* A write is answered the way the file's own requests are: after the open, which is a
            request of its own, so 'close' follows an immediate armed with the stream instead of
@@ -3607,21 +3610,31 @@ BF.fs = function () {
         for (var i = 0; i < queued.length; i++) writeChunk(queued[i][0], queued[i][1], queued[i][2]);
       }, false);
     }, false);
-    Object.setPrototypeOf(stream, streamProtoOf(WriteStream, Writable, writeStreamProto));
-    writeStreamProto = true;
-    /* Node's fs.WriteStream has close([callback]) beside end(): Next.js pipes its WASM SWC
-       tarball into a createWriteStream and calls close(cb) when the pipe finishes. Writable has
-       only end(), so without this the fallback download dies with 'TypeError: not a function'. */
-    stream.close = function (callback) {
-      var cb = typeof callback === 'function' ? callback : undefined;
-      var state = stream._writableState;
-      if (state && (state.finished || state.destroyed)) {
-        if (cb) process.nextTick(cb);
-        return;
-      }
-      stream.end(cb);
-    };
     return stream;
+  }
+
+  /* Node's fs.WriteStream has close([callback]) beside end(): Next.js pipes its WASM SWC
+     tarball into a createWriteStream and calls close(cb) when the pipe finishes. Writable has
+     only end(), so without this the fallback download dies with 'TypeError: not a function'.
+     It is on the prototype, as in Node, so a subclass can override it and call super.close(). */
+  WriteStream.prototype.close = function close(callback) {
+    var cb = typeof callback === 'function' ? callback : undefined;
+    var state = this._writableState;
+    if (state && (state.finished || state.destroyed)) {
+      if (cb) process.nextTick(cb);
+      return;
+    }
+    this.end(cb);
+  };
+
+  /* and fs.ReadStream's close([callback]): destroy, answering the callback once it is closed */
+  ReadStream.prototype.close = function close(callback) {
+    if (typeof callback === 'function') this.once('close', callback);
+    this.destroy();
+  };
+
+  fs.createWriteStream = function (p, opts) {
+    return new WriteStream(p, opts);
   };
 
   function dirClosedError() {
