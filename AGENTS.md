@@ -185,6 +185,10 @@
   untouched. Real Chrome, same page on the published worker vs this one: the guest logged `REQ /` only vs all five
   (`/`, `/rel.css`, `/rel.js`, `/root.css`, `/root.js`), `p` stayed `js:` vs `js:2`, and a server answering after 70 s
   delivered once with exactly one `REQ`. The vm checks (a scratch harness, `h/sw-test2.mjs`) are not in the repo.
+- **Playground terminal traps (real Chrome).** `VAR=value npm run build` is refused (`npm: cannot run here: it can only be run on a line of its own`):
+  `export VAR=value` on its own line, then `npm ...`. `bsk press Ctrl+C` does not stop a running node process there (the build ran on), so a
+  config change needs the run to end. A `NODE_OPTIONS=--require` preload that replaced `os.cpus` did not change Next's worker count (still 5).
+  `bsk` sessions close after 5 idle minutes with their container: a driver script that polls (`/private/tmp/.../nextrun.py` style) keeps one open.
 - **A hidden or covered browser tab shows a stale terminal.** `bsk read` of `.xterm-rows` returns the last painted rows: in
   a real-Chrome run on the published revision it showed `○ Compiling /page ...` for an hour while the first request had already
   finished (`GET / 200 in 3.0min (next.js: 12.8s, application-code: 2.8min)`: Next's own clock, not the wall time since the
@@ -210,5 +214,5 @@
   0 failed resources, `layout.css` loaded; the request at 04:25:26 was answered at 05:06:12, `GET / 200 in 2.6min` by Next's clock;
   Tailwind utilities not applied, Fast Refresh's WebSocket to `/_next/hmr` fails). A test page's root-relative files and links
   (`/root.css`, `/root.js`, `/about`, `/contact`) worked in real Chrome with the final worker; a root-relative LINK to a 70 s
-  page, history navigation and a remapped waiting page were checked in the vm harness only. Build and start in a browser: see
-  the commit bodies after this one if they ran. Not witnessed: Tailwind output under webpack. Do not claim more.
+  page, history navigation and a remapped waiting page were checked in the vm harness only. Build in a browser: it FAILS at static generation with the stock config (see known-limitations: three runs, 5 and 1 workers, every page over
+  Next's 60 s `staticPageGenerationTimeout`); start in a browser was not run. Not witnessed: Tailwind output under webpack. Do not claim more.
