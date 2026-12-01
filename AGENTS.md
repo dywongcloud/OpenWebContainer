@@ -163,15 +163,16 @@
 
 - **Status, only what was witnessed** (details in the commit bodies). Harness app, non-stock config, JIT source
   import: default `next build` with no flag exits 0 with a `Route (app)` table (2963 s), `next start` on that output
-  serves `/` 200 and `/nope` 404. Stock `create-next-app --yes` scaffold, JIT: `npm run dev` prints the
-  `--webpack` notice, `✓ Ready`, and `GET /` answers 200 with the same 13885 bytes real Node 24 returns for that
-  scaffold (first request ~17 min, second ~2 min, at host load 20-50), with the fonts' classes and the CSS link;
-  with the browser's default 30 s guest budget too. Open there: `Error: Route "/": Next.js encountered the
-  unstable value Date.now() while prerendering` from the dev validation render (React's `RequestInstance` runs
-  after `advanceStage(ShellStatic)`; real Node prints nothing, cause not found), and an immediate `socket hang up`
-  on the request that follows the first response of the harness client (a plain sequential `http.get` loop works).
-  Not witnessed: stock `npm run build`/`npm start` end to end (a stock build reached `Compiled successfully` and
-  `Collecting page data`), Tailwind output under webpack, any Next flow in a real browser (real Chrome witnessed
-  only the lowering itself: `STORE={"id":7}` with `OWC_ASYNC_LOWERING=1`, `undefined` without). Do not claim
-  more than that.
-
+  serves `/` 200 and `/nope` 404. Stock `create-next-app --yes` scaffold (`cacheComponents: true`), JIT source import in
+  Node 24, commands typed alone: `npm run build` exits 0 with the `Route (app)` table (3643 s: compile 23.7 min, static
+  pages 16.7 min after two 60 s retries at host load 20-60); `npm start` on that output serves `/` 200 (10866 bytes) and
+  `/nope` 404; `npm run dev` prints the `--webpack` notice and `✓ Ready` and `GET /` answers 200 with the same 13885 bytes
+  real Node 24 returns for that scaffold (first request ~17 min, second ~2 min), also under the browser's default 30 s
+  guest budget, with no workStore invariant, no webpack cache failure and no atomic-timer warning. Open in dev:
+  `Error: Route "/": Next.js encountered the unstable value Date.now() while prerendering` from the dev validation render
+  (real Node prints nothing; the page is still served), and an immediate `socket hang up` on the harness client's second
+  request (a plain sequential `http.get` loop works). Real Chrome (bsk, rebuilt bundle from the scratch tree): the lowering
+  program (`STORE={"id":7}` vs `undefined`), `create-next-app --yes` (362 packages, `Success! Created my-app`), and
+  `cd my-app && npm run dev` reaching `✓ Ready in 7.2s` with the preview link `:3000`; the first page compile in the
+  browser was still running. Not witnessed: a stock page rendered in a real browser, Tailwind output under webpack. Do not
+  claim more.

@@ -14,7 +14,7 @@ All rows in the tables below are real `scripts` keys from the four manifests on 
 
 `pnpm test` at the root is a **failing placeholder**, not a test runner. There is no `engines` field in any manifest; the root pins `"packageManager": "pnpm@8.15.3"`.
 
-The recursive workspace commands are not gates either: this repository ships no test files and no test runner, so `pnpm -r test` and `pnpm -r lint` find no `test`/`lint` scripts to run (both are no-ops that exit 0). The playground's ESLint 9 flat config throws a `TypeError` on this pinned tree, so no package exposes a working `lint` script. The real gates are `pnpm build` and `pnpm turbo run check-types --force`.
+`pnpm check:next-runtime` in `packages/core` (about 30 s, exits 1 on a failed check) is the one guard the repository carries: it runs small guest programs against what the Next.js runtime needs from the guest (async lowering and request-state isolation, timers, fs streams, the `next/font` transform, the shell's streaming of a compound line). Run it after touching any of those. The recursive workspace commands are not gates either: this repository ships no test files and no test runner, so `pnpm -r test` and `pnpm -r lint` find no `test`/`lint` scripts to run (both are no-ops that exit 0). The playground's ESLint 9 flat config throws a `TypeError` on this pinned tree, so no package exposes a working `lint` script. The real gates are `pnpm build` and `pnpm turbo run check-types --force`.
 
 ```bash
 pnpm install
@@ -36,6 +36,7 @@ pnpm build
 | `dev` | `tsc --project tsconfig.json --watch` |
 | `check-types` | `tsc --noEmit` |
 | `typecheck` | `tsc --noEmit` |
+| `check:next-runtime` | `tsx scripts/check-next-runtime.mts` |
 | `prepublishOnly` | `npm run clean && npm run build` |
 
 ### Build order

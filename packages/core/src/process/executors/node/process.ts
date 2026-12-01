@@ -2784,7 +2784,7 @@ export class NodeProcess extends Process {
             if (meta?.name === 'next') major = parseInt(String(meta.version ?? '0'), 10) || 0;
         } catch { /* an unreadable package.json is not a Next to steer */ }
         if (major < 16) return args;
-        this.emitGuestOutput({ stderr: 'OpenWebContainer: Next.js ' + major + ' defaults to Turbopack, which needs native bindings this container cannot load; running with --webpack (pass --turbopack to opt out).\n' });
+        this.emitGuestOutput({ stdout: 'OpenWebContainer: Next.js ' + major + ' defaults to Turbopack, which needs native bindings this container cannot load; running with --webpack (pass --turbopack to opt out).\n' });
         return [...args, '--webpack'];
     }
 
