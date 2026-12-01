@@ -25,7 +25,7 @@
   `ReferenceError: 'settleIO' is not defined` while the built worker was fine. When a
   source-level JIT witness must be trusted, export a clean tree from `origin/main`
   (`git archive` or `gh api .../git/trees/main?recursive=1` + blobs), `pnpm install` there,
-  and witness against that. `.gm/witness-log.md` in the checkout is a local 160 KB log; the
+  and witness against that. `.gm/witness-log.md` in the checkout is a local 170 KB log; the
   tracked one is a 3 KB stub, so publish witnesses in commit bodies and here, not as a file.
 
 - Core has no unit-test runner. `pnpm check:next-runtime` (`scripts/check-next-runtime.mts`,
@@ -43,8 +43,8 @@
   constant); log every module, or every 25th, before diagnosing a hang. Absolute timings
   are unusable when the host is loaded: at load average 58-207 the harness's own 1-second
   timers took 37-130 s of wall time, and guest time ran ~0.5x wall time. Judge only
-  within-run ratios. First `next dev` request of a stock scaffold: ~20 min; `next build`
-  ~50 min, on a loaded 11-core host.
+  within-run ratios. On a loaded 11-core host the Node-hosted harness took ~17 min for the first `next dev`
+  request of a stock scaffold and 3643 s for its `next build`.
 
 - Harness traps that cost hours: (1) a harness that types `cmd; echo EXIT=$?` into the guest
   shell saw NOTHING until `cmd` ended, because the shell used to collect the output of every step
@@ -83,9 +83,9 @@
 - **Bundler.** Next 16.4.6 defaults to Turbopack (`dist/lib/bundler.js parseBundlerArgs()`),
   whose project API needs a native `createProject`: the `napi/next-swc` shim refuses it
   (`ERR_OWC_SWC_NATIVE_UNAVAILABLE`, printed AFTER `✓ Ready`). `process.ts defaultNextBundler`
-  appends `--webpack` (and says so on stderr) to `next dev|build` of major >= 16 run through
+  appends `--webpack` (and says so on stdout) to `next dev|build` of major >= 16 run through
   `next/dist/bin/next` or `node_modules/.bin/next` when no bundler flag or bundler variable is
-  present; explicit `--turbopack` meets the refusal. Refuted routes, do not retry: container-wide
+  present; explicit `--turbopack` is left alone and meets the refusal (read from the code, not run on this tree). Refuted routes, do not retry: container-wide
   `IS_WEBPACK_TEST` (test-only, hard-exits beside a competing flag, same webpack path), a
   `.env` `TURBOPACK=1` (silent parent/child split), the official WASM fallback (`wasm.js` exports
   10 names, none is `projectNew`; Next refuses Turbopack when `bindings.isWasm`),
@@ -137,7 +137,9 @@
   `docs/known-limitations.md`; unhandledRejection for lowered code is Node-faithful (exit 1) but its
   handler runs without the promise's ALS frame.
 
-- Guest runtime facts found with the stock scaffold (each has a check in `check-next-runtime`):
+- Guest runtime facts found with the stock scaffold (the streams, timers and shell items have a check in
+  `check-next-runtime`; the fetch watchdog and the promise-tracker leak were measured with scratch harnesses
+  that are not in the repo):
   `fs.WriteStream`/`ReadStream` were empty stubs, so graceful-fs inside webpack
   (`fs.WriteStream.apply(this, arguments)`) built an uninitialized stream and the persistent file cache
   failed with `The "body" argument must be of type function ... Received an instance of WriteStream`;
@@ -154,8 +156,8 @@
   ~750 B per lowered await; the pointer now exists only while a rejection is unhandled. The shell now
   streams a child of a typed compound line (`cd app && npm run dev`) instead of printing it when it ends.
 
-- `next/font` needs SWC's `next_font` transform, which the Babel shim lacked (the stock layout's `Geist()`
-  call threw at module evaluation). `napi/next-swc/next-font.ts` is that transform as a Babel plugin run
+- `next/font` needs SWC's `next_font` transform, which the Babel shim lacked (without it a font function is the
+  proxy `next/font/google` exports; the failure it caused was not recorded before the plugin existed). `napi/next-swc/next-font.ts` is that transform as a Babel plugin run
   next to `next/babel`: font calls become `import x from 'next/font/google/target.css?{"path","import",
   "arguments","variableName"}'` (the contract of `next-font-loader`), placed first, arguments must be literals,
   any other use of a font function is a build error as in SWC. After editing it run
@@ -166,20 +168,47 @@
   block-level `async function` declaration is var-hoisted (Annex B) once lowered; a subclass of `fs.ReadStream` or
   `WriteStream` that overrides `_read`/`_write` is shadowed by the instance's own options-based methods (`close`
   is on the prototype and can be overridden); `new AsyncFunction(...)` built from a lowered function's constructor
-  throws. The preview gateway answers a document request after 25 s with a self-refreshing page (`owc-sw.js`).
+  throws.
+
+- **Preview gateway (`apps/playground/public/owc-sw.js`) and its limits.** A Next.js dev page takes minutes to answer in the
+  guest, and three limits cut every request that long: the gateway (25 s), the API's `httpRequest` message (the worker
+  bridge's 30 s default) and `network/virtual/host-http.ts REQUEST_TIMEOUT_MS` (30 s, then the host destroys its
+  connection and answers `request to port N timed out`). They are now 4 min per request in the gateway (a service-worker
+  event must not outlive Chrome's five), 30 min 30 s in the API and 30 min in the container; a page LOAD shows the waiting
+  page after 25 s and its reloads JOIN the one request still out (`pendingDocuments`). Do not drop that: with a long
+  container limit each 28 s reload would otherwise queue another copy in the guest (the old 30 s limit hid it by killing
+  every copy). A second, older defect: a request made by a page the preview SHOWS carries that page's client id, which
+  `findClients` took for the playground window serving the port, so relative files hung to the deadline and root-relative
+  paths (`/_next/static/...`) never entered the `/__owc/preview/<port>/` prefix. The worker records preview pages
+  (navigation `resultingClientId`, else `clients.get(id).url`) and routes their same-origin requests, links (by referrer)
+  and fetches to the container and tab they came from; the playground's own requests are cached as `otherClients` and
+  untouched. Real Chrome, same page on the published worker vs this one: the guest logged `REQ /` only vs all five
+  (`/`, `/rel.css`, `/rel.js`, `/root.css`, `/root.js`), `p` stayed `js:` vs `js:2`, and a server answering after 70 s
+  delivered once with exactly one `REQ`. The vm checks (a scratch harness, `h/sw-test2.mjs`) are not in the repo.
+- **A hidden or covered browser tab shows a stale terminal.** `bsk read` of `.xterm-rows` returns the last painted rows: in
+  a real-Chrome run on the published revision it showed `○ Compiling /page ...` for an hour while the first request had already
+  finished (`GET / 200 in 3.0min (next.js: 12.8s, application-code: 2.8min)`: Next's own clock, not the wall time since the
+  request, which was longer). Take a screenshot first (it forces a paint) and read
+  the scrollback by wheel-scrolling `.xterm-screen`. `bsk press Ctrl+C` needs a fresh `sync --json` observation and context.
 
 - **Status, only what was witnessed** (details in the commit bodies). Harness app, non-stock config, JIT source
   import: default `next build` with no flag exits 0 with a `Route (app)` table (2963 s), `next start` on that output
   serves `/` 200 and `/nope` 404. Stock `create-next-app --yes` scaffold (`cacheComponents: true`), JIT source import in
   Node 24, commands typed alone: `npm run build` exits 0 with the `Route (app)` table (3643 s: compile 23.7 min, static
-  pages 16.7 min after two 60 s retries at host load 20-60); `npm start` on that output serves `/` 200 (10866 bytes) and
+  pages 16.7 min after two 60 s retries); `npm start` on that output serves `/` 200 (10866 bytes) and
   `/nope` 404; `npm run dev` prints the `--webpack` notice and `✓ Ready` and `GET /` answers 200 with the same 13885 bytes
-  real Node 24 returns for that scaffold (first request ~17 min, second ~2 min), also under the browser's default 30 s
-  guest budget, with no workStore invariant, no webpack cache failure and no atomic-timer warning. Open in dev:
+  real Node 24 returns for that scaffold (equal length only, no content diff; first request ~17 min, second ~2 min), also under the browser's default 30 s
+  guest budget, with no workStore invariant, no webpack cache failure and no atomic-timer warning. Both runs also printed
+  `getaddrinfo ENOTFOUND fonts.googleapis.com` + `Retrying 1/3...` (5 blocks in the build, 2 in the dev run: the Node
+  harness's undici 10 s connect timeout while the guest held the thread, by the harness's own log, not proven; neither failed). Open in dev:
   `Error: Route "/": Next.js encountered the unstable value Date.now() while prerendering` from the dev validation render
   (real Node prints nothing; the page is still served), and an immediate `socket hang up` on the harness client's second
   request (a plain sequential `http.get` loop works). Real Chrome (bsk, rebuilt bundle from the scratch tree): the lowering
   program (`STORE={"id":7}` vs `undefined`), `create-next-app --yes` (362 packages, `Success! Created my-app`), and
-  `cd my-app && npm run dev` reaching `✓ Ready in 7.2s` with the preview link `:3000`; the first page compile in the
-  browser was still running. Not witnessed: a stock page rendered in a real browser, Tailwind output under webpack. Do not
-  claim more.
+  `cd my-app && npm run dev` reaching `✓ Ready in 7.2s` with the preview link `:3000`, and the first `GET / 200` printed (3.0 min and
+  2.8 min of Next's clock in two runs); and with the gateway changes above the stock page rendered in the preview tab (title `Create Next App`, 8 scripts, hydrated,
+  0 failed resources, `layout.css` loaded; the request at 04:25:26 was answered at 05:06:12, `GET / 200 in 2.6min` by Next's clock;
+  Tailwind utilities not applied, Fast Refresh's WebSocket to `/_next/hmr` fails). A test page's root-relative files and links
+  (`/root.css`, `/root.js`, `/about`, `/contact`) worked in real Chrome with the final worker; a root-relative LINK to a 70 s
+  page, history navigation and a remapped waiting page were checked in the vm harness only. Build and start in a browser: see
+  the commit bodies after this one if they ran. Not witnessed: Tailwind output under webpack. Do not claim more.

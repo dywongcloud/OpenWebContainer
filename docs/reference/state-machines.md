@@ -10,7 +10,7 @@ Three machines on this page are **not** product runtime behaviour and are labell
 | [2. Process lifecycle](#2-process-lifecycle) | product | `packages/core/src/process/base/process.ts:67,180-214`, `base/types.ts:4-10` |
 | [3. COEP first-boot lock](#3-coep-first-boot-lock) | product | `packages/api/src/worker/bridge.ts:19-50` |
 | [4. Guest execution budget](#4-guest-execution-budget) | product | `packages/core/src/container.ts:28-38`, `runtime/host-bridge.ts:99-125` |
-| [5. Preview request routing](#5-preview-request-routing) | product | `apps/playground/public/owc-sw.js:12-30,83-148,162-227` |
+| [5. Preview request routing](#5-preview-request-routing) | product | `apps/playground/public/owc-sw.js` (`handlePreview`, `handleSameOrigin`, `documentAnswer`, `forward`, `findClients`, `askClient`) |
 | [6. npm install bounded retry](#6-npm-install-bounded-retry-corpus-gate) | corpus gate | `memory/owc-npm-fetch-transient-retry.md:25-43` |
 | [7. Git command dispatch](#7-git-command-dispatch) | product | `packages/core/src/git/cli.ts:13-51`, `boundaries.ts:38-55` |
 | [8. Preview gateway registration](#8-preview-gateway-registration) | product | `apps/playground/src/preview/gateway.ts:113-170,172-227` |
@@ -164,26 +164,26 @@ stateDiagram-v2
   Failed --> [*]: 502 or named error status
 ```
 
-**Text alternative.** The service worker intercepts only paths starting `/__owc/preview/`. A pattern miss is 404, an out-of-range port is 400. For a valid request it reads `__owc-tab` from the query, removes it from the path seen by the guest, and computes a 25000 ms deadline. With no window clients it polls every 250 ms up to 10000 ms and then reports 504. Once candidates exist, `findClients` puts the requesting tab first (whether or not it advertised the port), then windows that advertised the port, then all windows as a fallback. An advertised port gets the full deadline; a purely fallback path gets only 4000 ms. Each candidate is asked over a `MessagePort`; a 503 does not end the search because another window may serve the port, so it is held as the answer of last resort. A handler error or an expired deadline gives 502 or a named error status. A successful reply has absolute `Location` headers rewritten under the preview prefix with the tab id preserved, hop-by-hop headers dropped and `cache-control: no-store` set.
+**Text alternative.** The service worker takes every path starting `/__owc/preview/`, and the same-origin requests (files, fetches, links) of a page the preview shows, whose paths start at the root (`/_next/static/...`); the playground's own requests are left alone. A pattern miss is 404, an out-of-range port is 400. For a valid request it reads `__owc-tab` from the query, removes it from the path seen by the guest, and computes a deadline of `REQUEST_TIMEOUT_MS` (240000 ms); a page load instead waits `DOCUMENT_WAIT_MS` (25000 ms) on one shared request that lives up to 31 minutes, and shows a waiting page that reloads at its address under the prefix. With no window clients it polls every 250 ms up to 10000 ms and then reports 504. Once candidates exist, `findClients` puts the requesting tab first (whether or not it advertised the port), then windows that advertised the port, then all windows as a fallback. An advertised port gets the full deadline; a purely fallback path gets only 4000 ms. Each candidate is asked over a `MessagePort`; a 503 does not end the search because another window may serve the port, so it is held as the answer of last resort. A handler error or an expired deadline gives 502 or a named error status. A successful reply has absolute `Location` headers rewritten under the preview prefix with the tab id preserved, hop-by-hop headers dropped and `cache-control: no-store` set.
 
 | From | Event | To |
 | --- | --- | --- |
-| (start) | `fetch`, prefix match (`owc-sw.js:83-90`) | Intercepted |
-| Intercepted | `PREVIEW_PATTERN` miss (:93-96) | BadPath, 404 |
-| Intercepted | port < 1 or > 65535 (:97-100) | BadPort, 400 |
-| Intercepted | port valid, tab read (:101-103) | Discovering |
-| Discovering | no clients (:163-171) | WaitingForClient |
-| WaitingForClient | 10000 ms elapsed (:194-197) | TimedOut, 504 |
+| (start) | `fetch`, prefix match | Intercepted |
+| Intercepted | `PREVIEW_PATTERN` miss | BadPath, 404 |
+| Intercepted | port < 1 or > 65535 | BadPort, 400 |
+| Intercepted | port valid, tab read | Discovering |
+| Discovering | no clients | WaitingForClient |
+| WaitingForClient | 10000 ms elapsed | TimedOut, 504 |
 | WaitingForClient, Discovering | clients found | Candidates |
-| Candidates | requester first, then advertised/fallback (:179-191) | Asking |
-| Asking | 503 (:124-128) | TryingNext |
+| Candidates | requester first, then advertised/fallback | Asking |
+| Asking | 503 | TryingNext |
 | TryingNext | candidate left before budget | Asking |
-| TryingNext | no better answer, 503 kept (:134) | Answered |
-| Asking | status != 503 (:127) | Answered |
-| Asking | handler error or deadline (:135-147, 201-227) | Failed, 502 |
-| Answered | rewrite, drop headers, no-store (:230-255) | (end) |
+| TryingNext | no better answer, 503 kept | Answered |
+| Asking | status != 503 | Answered |
+| Asking | handler error or deadline | Failed, 502 |
+| Answered | rewrite, drop headers, no-store | (end) |
 
-Source: `apps/playground/public/owc-sw.js:12-30,41-51,58-66,83-148,162-227,230-255`.
+Source: `apps/playground/public/owc-sw.js` (`fetch` listener, `handlePreview`, `handleSameOrigin`, `previewDocumentOf`, `documentAnswer`, `forward`, `findClients`, `askClient`, `responseFromReply`).
 
 ## 6. npm install bounded retry (corpus gate)
 
@@ -298,7 +298,7 @@ stateDiagram-v2
 | Serving | `reply.postMessage` (:218-225) | Advertising |
 | Advertising | `stop()` / `stopAll()` (:115-120,165-169) | Stopped |
 
-Source: `apps/playground/src/preview/gateway.ts:113-170,172-227`, `apps/playground/public/owc-sw.js:41-51,75-81`.
+Source: `apps/playground/src/preview/gateway.ts:113-170,172-227`, `apps/playground/public/owc-sw.js` (the `message` listener, `install`, `activate`).
 
 ## 9. Differential compatibility verdict
 

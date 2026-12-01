@@ -5,6 +5,15 @@ import { ProcessOptions } from '../process/types';
 import { ProcessEvent } from '../process/types';
 import { HostRequest, IframeBridge } from '../iframe/bridge';
 
+/**
+ * How long a request to a guest server may wait for its answer. A page can take minutes to render in
+ * the container (the first request of a Next.js development server compiles and renders for several),
+ * and the worker's 30 s default for the rest of its messages would cut it off long before. The worker
+ * gives up on a request at 30 minutes itself (`network/virtual/host-http.ts`) and answers with an
+ * error; this is a little longer so that its answer, not this timer, is what the caller sees.
+ */
+const HTTP_REQUEST_TIMEOUT_MS = 30 * 60 * 1000 + 30 * 1000;
+
 export class ContainerManager {
     private worker: WorkerBridge;
     private iframeBridge?: IframeBridge;
@@ -381,7 +390,7 @@ export class ContainerManager {
                     },
                     port
                 }
-            });
+            }, HTTP_REQUEST_TIMEOUT_MS);
 
             if (response.type === 'networkError') {
                 throw new Error(response.payload.response.error);

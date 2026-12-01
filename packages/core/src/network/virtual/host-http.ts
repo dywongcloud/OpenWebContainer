@@ -39,7 +39,14 @@ interface HostHttpState {
     observers: Set<GuestServerObserver>;
 }
 
-const REQUEST_TIMEOUT_MS = 30000;
+/*
+ * How long the host waits for a guest server to finish answering. A page can take minutes to render in
+ * the guest: the first request of a Next.js development server waits for a compile and then renders for
+ * minutes more, and a limit of 30 s turned every such page into `request to port N timed out`. The
+ * limit only has to end a request that will never be answered, so it is long; the caller that wants
+ * to give up sooner (the preview gateway shows a waiting page) does so on its own side.
+ */
+const REQUEST_TIMEOUT_MS = 30 * 60 * 1000;
 const HOP_BY_HOP_REQUEST_HEADERS = new Set(['connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'content-length', 'te', 'trailer', 'upgrade']);
 const NO_BODY_STATUSES = new Set([101, 103, 204, 205, 304]);
 const states = new WeakMap<VirtualNetwork, HostHttpState>();
