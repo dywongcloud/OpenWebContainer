@@ -123,5 +123,28 @@ export const NAPI_SHIMS: readonly NapiShim[] = [
         name: 'next-swc',
         binaries: ['next-swc.linux-x64-gnu.node', 'next-swc.linux-x64-musl.node'],
         packages: { '@next/swc-linux-x64-gnu': ['next-swc.linux-x64-gnu.node'], '@next/swc-linux-x64-musl': ['next-swc.linux-x64-musl.node'] }
+    },
+    {
+        // @tailwindcss/oxide 4.x: index.js is napi-rs's loader, which requires ./tailwindcss-oxide.linux-x64-<libc>.node and then
+        // @tailwindcss/oxide-linux-x64-<libc>, whose package main IS that .node file. npm ships the real ELF file, so the listed
+        // paths exist and writeNapiPlaceholders skips them; they register the package names in NAPI_PACKAGES. The one export Tailwind
+        // uses is Scanner, served in JavaScript; see src/napi/tailwind-oxide/scanner.ts.
+        name: 'tailwind-oxide',
+        binaries: ['tailwindcss-oxide.linux-x64-gnu.node', 'tailwindcss-oxide.linux-x64-musl.node'],
+        packages: {
+            '@tailwindcss/oxide-linux-x64-gnu': ['tailwindcss-oxide.linux-x64-gnu.node'],
+            '@tailwindcss/oxide-linux-x64-musl': ['tailwindcss-oxide.linux-x64-musl.node']
+        }
+    },
+    {
+        // lightningcss 1.x: node/index.js requires lightningcss-linux-x64-<gnu|musl>, whose main IS lightningcss.linux-x64-<libc>.node,
+        // and then ../lightningcss.linux-x64-<libc>.node. The same arrangement as oxide: npm ships the file, the entries register the
+        // packages. transform is served unchanged (no minify, no lowering); see src/napi/lightningcss/index.ts.
+        name: 'lightningcss',
+        binaries: ['lightningcss.linux-x64-gnu.node', 'lightningcss.linux-x64-musl.node'],
+        packages: {
+            'lightningcss-linux-x64-gnu': ['lightningcss.linux-x64-gnu.node'],
+            'lightningcss-linux-x64-musl': ['lightningcss.linux-x64-musl.node']
+        }
     }
 ];

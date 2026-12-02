@@ -11,7 +11,9 @@
  *   - what the first request of `next dev` was made slow by stays fixed: the strict-mode scan is linear, the byte channel and the
  *     file system's caches answer as the uncached code did (including after a change made from outside the guest), the stack
  *     column cache follows a rewritten file, Next's own files are left unchanged only where that is what SWC would return, and
- *     the two Next source patches apply exactly once.
+ *     the Next source patches apply exactly once;
+ *   - Tailwind CSS v4 runs under webpack: the JavaScript stand-ins for its two native add-ons (oxide's Scanner, lightningcss) find
+ *     the class names and answer through process.dlopen, and `turbopack.rules` that name a CSS loader are run as webpack rules.
  *
  * Usage (in packages/core): pnpm check:next-runtime       exits 1 when a check fails.
  */
@@ -21,6 +23,9 @@ import { createBabelLowerer } from '../src/process/executors/node/runtime/babel-
 import { createNextFontPlugin } from '../src/napi/next-swc/next-font';
 import { opensStrict } from '../src/process/executors/node/runtime/async-lowering';
 import { patchSource } from '../src/process/executors/node/runtime/source-patches';
+import { createAddon as createOxide } from '../src/napi/tailwind-oxide/index';
+import { createAddon as createLightningCss } from '../src/napi/lightningcss/index';
+import { NAPI_SHIMS } from '../src/napi/registry';
 import { readFileSync } from 'node:fs';
 
 const failures: string[] = [];
@@ -330,6 +335,125 @@ console.log('GUEST_DONE');`;
         patchSource(configShared, 'mcpServer: true, mcpServer: true,') === 'mcpServer: true, mcpServer: true,' && patchSource('/app/x.js', 'mcpServer: true,') === 'mcpServer: true,');
     check('source patches: the MCP middleware is required when first used',
         /get getMcpMiddleware/.test(patchSource(reloader, 'const _getmcpmiddleware = require("../mcp/get-mcp-middleware");')));
+}
+
+// 10. Tailwind CSS v4 under webpack: a scaffold wires Tailwind for Turbopack only (turbopack.rules names @tailwindcss/turbopack for *.css),
+//     so on webpack the stylesheet was served as written and the page had none of its utilities
+{
+    // 10a. oxide's Scanner in JavaScript, over an in-memory file system
+    const text = new TextEncoder();
+    const memory = (files: Record<string, string>) => {
+        const dirs = new Set<string>(['/']);
+        for (const path of Object.keys(files)) { let d = path; while (d.lastIndexOf('/') > 0) { d = d.slice(0, d.lastIndexOf('/')); dirs.add(d); } }
+        return {
+            read: (path: string) => (path in files ? text.encode(files[path]) : undefined),
+            stat: (path: string) => (dirs.has(path) ? 'dir' as const : path in files ? 'file' as const : undefined),
+            readdir: (path: string) => {
+                if (!dirs.has(path)) return undefined;
+                const prefix = path === '/' ? '/' : path + '/';
+                const names = new Set<string>();
+                for (const entry of [...Object.keys(files), ...dirs]) if (entry !== path && entry.startsWith(prefix)) names.add(entry.slice(prefix.length).split('/')[0]);
+                return [...names];
+            }
+        };
+    };
+    const project: Record<string, string> = {
+        '/p/.gitignore': 'dist\n*.log\nsecret/\n/local.txt\n',
+        '/p/app/page.tsx': `export default function P() { return <div className="flex min-h-screen items-center bg-[url('/a.png')] w-[calc(100%-1rem)] md:hover:bg-black/50 !p-4 -mt-2 [&>*]:p-2">{x ? 'text-red-500' : "text-blue-500"}</div>; }`,
+        '/p/app/globals.css': '@import "tailwindcss";\n.x { @apply font-bold; }\n',
+        '/p/public/logo.svg': '<svg class="size-4 fill-current"></svg>',
+        '/p/page.html': '{\\"className\\":\\"x\\",\\"style\\":{\\"display\\":\\"inline-block\\"}}',
+        '/p/README.md': 'Open [https://example.com/x] now',
+        '/p/node_modules/x/index.js': '"from-node-modules"', '/p/.next/server.js': '"from-next-dir"', '/p/dist/out.js': '"from-dist"',
+        '/p/debug.log': '"from-log"', '/p/secret/key.txt': '"from-secret"', '/p/local.txt': '"from-local"', '/p/img.png': '"from-png"',
+        '/p/package-lock.json': '"from-lock"', '/p/src/a.ts': '"from-src"', '/p/src/skip.ts': '"from-skip"'
+    };
+    const oxide = createOxide({ fs: memory(project) });
+    const detect = new oxide.Scanner({ sources: [{ base: '/p', pattern: '**/*', negated: false }] });
+    const words = new Set(detect.scan());
+    const missing = ['flex', 'min-h-screen', 'items-center', "bg-[url('/a.png')]", 'w-[calc(100%-1rem)]', 'md:hover:bg-black/50', '!p-4', '-mt-2', '[&>*]:p-2',
+        'text-red-500', 'text-blue-500', 'font-bold', 'size-4', 'fill-current', 'inline-block'].filter((word) => !words.has(word));
+    check('oxide scanner: the class names of a tsx file, a stylesheet, an svg and escaped JSON are all found', missing.length === 0, 'missing: ' + missing.join(' '));
+    const leaked = ['from-node-modules', 'from-next-dir', 'from-dist', 'from-log', 'from-secret', 'from-local', 'from-png', 'from-lock', '[https://example.com/x]'].filter((word) => words.has(word));
+    check('oxide scanner: .gitignore, generated and hidden directories, binary and lock files and URLs are not read', leaked.length === 0, 'found: ' + leaked.join(' '));
+    check('oxide scanner: files and globs are reported for the loader to register as dependencies',
+        detect.files.includes('/p/app/page.tsx') && detect.files.includes('/p/app/globals.css') && !detect.files.includes('/p/node_modules/x/index.js')
+        && JSON.stringify(detect.globs) === JSON.stringify([{ base: '/p', pattern: '**/*' }]));
+    const explicit = new oxide.Scanner({ sources: [{ base: '/p', pattern: 'src/**/*.ts', negated: false }, { base: '/p', pattern: 'src/skip.ts', negated: true }] });
+    const explicitWords = new Set(explicit.scan());
+    check('oxide scanner: a glob source is relative to its base and a negated source removes files',
+        explicitWords.has('from-src') && !explicitWords.has('from-skip') && !explicitWords.has('flex') && JSON.stringify(explicit.normalizedSources.map((s) => s.pattern)) === JSON.stringify(['src/**/*.ts', '!src/skip.ts']));
+    check('oxide scanner: scanFiles reads the content it is given', new oxide.Scanner().scanFiles([{ content: '<p class="mt-4 text-sm">', extension: 'html' }]).includes('text-sm'));
+
+    // 10b. lightningcss's transform answers the CSS it was given, as a Buffer, and refuses what it cannot do
+    const lightning = createLightningCss({ Buffer: { from: (data: ArrayBuffer | ArrayLike<number>, offset?: number, length?: number) => Buffer.from(data as ArrayBuffer, offset, length) } });
+    const css = '.a { color: red; &:hover { color: blue } }';
+    const transformed = (lightning.transform as (o: unknown) => { code: Buffer; warnings: unknown[] })({ filename: 'a.css', code: Buffer.from(css), minify: true });
+    check('lightningcss shim: transform returns the same CSS as a Buffer (the caller reads it with .toString())', Buffer.isBuffer(transformed.code) && transformed.code.toString() === css && transformed.warnings.length === 0);
+    const refusal = (fn: () => unknown) => { try { fn(); return ''; } catch (e) { return String((e as { code?: string }).code); } };
+    check('lightningcss shim: a visitor, cssModules and bundle fail with a named error',
+        refusal(() => lightning.transform({ code: Buffer.from(css), visitor: { Rule() { return undefined; } } })) === 'ERR_OWC_LIGHTNINGCSS_NATIVE_UNAVAILABLE'
+        && refusal(() => lightning.transform({ code: Buffer.from(css), cssModules: true })) === 'ERR_OWC_LIGHTNINGCSS_NATIVE_UNAVAILABLE'
+        && refusal(() => lightning.bundle({ code: Buffer.from(css) })) === 'ERR_OWC_LIGHTNINGCSS_NATIVE_UNAVAILABLE');
+
+    // 10c. both are registered under the files npm installs for linux x64 (gnu and musl)
+    const shimNamed = (name: string) => NAPI_SHIMS.find((shim) => shim.name === name);
+    check('napi registry: oxide and lightningcss are served for the linux x64 packages npm installs',
+        JSON.stringify(Object.keys(shimNamed('tailwind-oxide')?.packages ?? {})) === JSON.stringify(['@tailwindcss/oxide-linux-x64-gnu', '@tailwindcss/oxide-linux-x64-musl'])
+        && JSON.stringify(Object.keys(shimNamed('lightningcss')?.packages ?? {})) === JSON.stringify(['lightningcss-linux-x64-gnu', 'lightningcss-linux-x64-musl']));
+
+    // 10d. in the guest: requiring the platform package reaches process.dlopen, which answers from the shim, which reads the guest's files
+    const files: Record<string, string> = {};
+    for (const [path, content] of Object.entries(project)) files['/t/proj' + path.slice(2)] = content;
+    files['/t/node_modules/@tailwindcss/oxide-linux-x64-gnu/package.json'] = '{"name":"@tailwindcss/oxide-linux-x64-gnu","main":"tailwindcss-oxide.linux-x64-gnu.node"}';
+    files['/t/node_modules/@tailwindcss/oxide-linux-x64-gnu/tailwindcss-oxide.linux-x64-gnu.node'] = 'OWC Node-API placeholder\n';
+    files['/t/node_modules/lightningcss-linux-x64-gnu/package.json'] = '{"name":"lightningcss-linux-x64-gnu","main":"lightningcss.linux-x64-gnu.node"}';
+    files['/t/node_modules/lightningcss-linux-x64-gnu/lightningcss.linux-x64-gnu.node'] = 'OWC Node-API placeholder\n';
+    files['/t/tailwind.js'] = `
+const addon = require('/t/node_modules/@tailwindcss/oxide-linux-x64-gnu');
+const scanner = new addon.Scanner({ sources: [{ base: '/t/proj', pattern: '**/*', negated: false }] });
+const found = scanner.scan();
+console.log('OXIDE ' + [typeof addon.Scanner, found.includes('items-center'), found.includes('inline-block'), found.includes('from-node-modules'), scanner.files.includes('/t/proj/app/page.tsx')].join(' '));
+const lightning = require('/t/node_modules/lightningcss-linux-x64-gnu');
+const out = lightning.transform({ filename: 'a.css', code: Buffer.from('a { color: red }') });
+console.log('LIGHTNING ' + [typeof lightning.transform, Buffer.isBuffer(out.code), out.code.toString()].join(' '));
+console.log('GUEST_DONE');`;
+    const tailwind = await guest(files, '/t/tailwind.js');
+    check('in the guest: oxide\'s Scanner reads the guest files through process.dlopen', /OXIDE function true true false true/.test(tailwind), tailwind.slice(0, 200));
+    check('in the guest: lightningcss\'s transform answers through process.dlopen', /LIGHTNING function true a \{ color: red \}/.test(tailwind), tailwind.slice(0, 200));
+
+    // 10e. turbopack.rules as webpack rules: the patch applies once to Next's webpack-config.js and the rules it adds are the right ones
+    const webpackConfig = '/app/node_modules/next/dist/build/webpack-config.js';
+    const anchor = '// Inject missing React Refresh loaders so that development mode is fast:';
+    const original = '    if (hasUserCssConfig) {\n    }\n    ' + anchor + '\n    if (dev && isClient) {\n        attachReactRefresh(webpackConfig, defaultLoaders.babel);\n    }\n';
+    const patched = patchSource(webpackConfig, original);
+    check('source patches: turbopack.rules are run as webpack rules after Next decides about user CSS, before React Refresh',
+        patched !== original && patched.indexOf('hasUserCssConfig') < patched.indexOf('config.turbopack.rules') && patched.indexOf('config.turbopack.rules') < patched.indexOf('attachReactRefresh'));
+    check('source patches: the rules patch needs its anchor exactly once and only in webpack-config.js',
+        patchSource(webpackConfig, original + original) === original + original && patchSource('/app/node_modules/next/dist/build/other.js', original) === original);
+    const from = patched.indexOf(';(function (rules) {');
+    const to = patched.indexOf(anchor, from);
+    const rulesOf = (turbopackRules: unknown, dir = '/p'): Array<{ enforce?: string; test: (file: string) => boolean; use: unknown }> => {
+        const config: { module: { rules: unknown[] } } = { module: { rules: [{ existing: true }] } };
+        new Function('webpackConfig', 'config', 'dir', patched.slice(from, to))(config, { turbopack: { rules: turbopackRules } }, dir);
+        return config.module.rules.slice(1) as Array<{ enforce?: string; test: (file: string) => boolean; use: unknown }>;
+    };
+    const scaffold = rulesOf({ '*.css': { loaders: ['@tailwindcss/turbopack'], as: '*.css' } });
+    check('turbopack.rules: the scaffold\'s Tailwind rule runs first, on every .css file and only those',
+        scaffold.length === 1 && scaffold[0].enforce === 'pre' && JSON.stringify(scaffold[0].use) === JSON.stringify([{ loader: '@tailwindcss/turbopack' }])
+        && scaffold[0].test('/p/app/globals.css') && scaffold[0].test('/p/src/deep/a.module.css') && !scaffold[0].test('/p/app/a.scss') && !scaffold[0].test('/p/app/x.css/y.js'));
+    const others = rulesOf({
+        '*.svg': { loaders: ['@svgr/webpack'], as: '*.js' },
+        '**/*.mdx': { loaders: [{ loader: 'mdx-loader', options: { a: 1 } }] },
+        'src/styles/*.{css,pcss}': [{ loaders: ['x-loader'], as: '*.css' }, { loaders: ['y-loader'], condition: { browser: true } }],
+        '*.txt': { loaders: [] }, '*.md': false
+    });
+    check('turbopack.rules: a rule whose output is not CSS, one with a condition, one without loaders and `false` are left to Turbopack',
+        others.length === 2 && JSON.stringify(others[0].use) === JSON.stringify([{ loader: 'mdx-loader', options: { a: 1 } }]) && others[0].test('/p/docs/a/b.mdx') && others[0].test('/p/a.mdx'));
+    check('turbopack.rules: a key with a path matches from the project directory',
+        others[1].test('/p/src/styles/a.pcss') && !others[1].test('/p/src/other/a.pcss') && !others[1].test('/p/other/src/styles/a.css'));
+    check('turbopack.rules: no rules, or no webpack module, adds nothing and throws nothing',
+        rulesOf(undefined).length === 0 && (() => { new Function('webpackConfig', 'config', 'dir', patched.slice(from, to))({}, { turbopack: { rules: { '*.css': { loaders: ['a'] } } } }, '/p'); return true; })());
 }
 
 console.log(failures.length === 0 ? 'ALL CHECKS PASSED' : 'FAILED: ' + failures.join('; '));

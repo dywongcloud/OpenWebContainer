@@ -11,13 +11,19 @@ import {
 	type SnapshotMeta,
 	type SnapshotServer
 } from "../persist/snapshot";
+import { isBulk } from "../persist/restartLine";
 
 /*
  * How much of the tree one pass copies, and how often a pass runs. A pass reads that many files
  * and walks the whole tree once to find them, because the container runs on one thread -- the
- * same thread the command in the terminal is using -- and a pass that read everything an install
- * wrote would take the thread for seconds at a time. Cycling through the tree instead copies all
+ * same thread the command in the terminal is using -- and a pass that read everything the tree
+ * holds would take the thread for seconds at a time. Cycling through the tree instead copies all
  * of it eventually and never takes the thread for long.
+ *
+ * What an install or a build wrote (`isBulk`: node_modules, .next, the npm cache) is not copied.
+ * It was, in path order, and `package.json` sorts after `node_modules`, so a reload a few minutes
+ * after `create-next-app` restored a project with no `package.json`; and what came back of
+ * `node_modules` was text only and under the size limit, which is not a package (see restartLine).
  */
 const FILES_PER_PASS = 120;
 const SAVE_INTERVAL_MS = 2000;
@@ -67,6 +73,12 @@ export function usePersistence({ containerReady, container, openFile, servers, o
 	const onRestoredRef = useRef(onRestored);
 	onRestoredRef.current = onRestored;
 	const restoringRef = useRef(false);
+	/*
+	 * Set when the restore has put the stored files back. A save pass lists the container and deletes
+	 * every stored path the container does not have, so one that ran while the restore was still
+	 * writing deleted the files not yet written back from the copy the restore was reading.
+	 */
+	const restoredRef = useRef(false);
 
 	useEffect(() => {
 		if (!containerReady || !container || restoringRef.current) return;
@@ -79,32 +91,38 @@ export function usePersistence({ containerReady, container, openFile, servers, o
 		 * the first had left and never started.
 		 */
 		(async () => {
-			const [files, meta] = await Promise.all([readFiles(), readMeta()]);
-			if (!container) return;
+			try {
+				const [stored, meta] = await Promise.all([readFiles(), readMeta()]);
+				if (!container) return;
+				/* A copy an earlier version made holds node_modules; it is not put back (see restartLine). */
+				const files = stored.filter((file) => !isBulk(file.path));
 
-			const directories = new Set<string>();
-			for (const file of files) {
-				let directory = file.path.slice(0, Math.max(0, file.path.lastIndexOf("/")));
-				while (directory.length > 1 && !directories.has(directory)) {
-					directories.add(directory);
-					directory = directory.slice(0, Math.max(0, directory.lastIndexOf("/")));
+				const directories = new Set<string>();
+				for (const file of files) {
+					let directory = file.path.slice(0, Math.max(0, file.path.lastIndexOf("/")));
+					while (directory.length > 1 && !directories.has(directory)) {
+						directories.add(directory);
+						directory = directory.slice(0, Math.max(0, directory.lastIndexOf("/")));
+					}
 				}
-			}
-			for (const directory of [...directories].sort((left, right) => left.length - right.length)) {
-				try {
-					await container.createDirectory(directory);
-				} catch {
-					/* the container already has it */
+				for (const directory of [...directories].sort((left, right) => left.length - right.length)) {
+					try {
+						await container.createDirectory(directory);
+					} catch {
+						/* the container already has it */
+					}
 				}
-			}
-			for (const file of files) {
-				try {
-					await container.writeFile(file.path, file.text);
-				} catch {
-					/* a path the container will not take back */
+				for (const file of files) {
+					try {
+						await container.writeFile(file.path, file.text);
+					} catch {
+						/* a path the container will not take back */
+					}
 				}
+				if (meta) onRestoredRef.current(meta);
+			} finally {
+				restoredRef.current = true;
 			}
-			if (meta) onRestoredRef.current(meta);
 		})();
 	}, [containerReady, container]);
 
@@ -116,14 +134,15 @@ export function usePersistence({ containerReady, container, openFile, servers, o
 		let timer: ReturnType<typeof setTimeout> | undefined;
 
 		const pass = async () => {
-			if (running) return;
+			if (running || !restoredRef.current) return;
 			running = true;
 			try {
 				const listed = await withTimeout(container!.listFiles("/"), LIST_TIMEOUT_MS);
 				if (!listed) return;
-				const paths = listed.filter(isContainerFile).sort();
+				const paths = listed.filter((path) => isContainerFile(path) && !isBulk(path)).sort();
+				const present = new Set(paths);
 				const stored = new Set(await readStoredPaths());
-				const gone = [...stored].filter((path) => !paths.includes(path));
+				const gone = [...stored].filter((path) => !present.has(path));
 				if (gone.length > 0) {
 					await deleteFiles(gone);
 				}

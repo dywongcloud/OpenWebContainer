@@ -10,6 +10,7 @@ import { FolderOpen, Terminal as TerminalIcon, Code, Loader2, Save } from "lucid
 import { useShell } from "./hooks/useShell";
 import { usePersistence } from "./hooks/usePersistence";
 import type { SnapshotMeta, SnapshotServer } from "./persist/snapshot";
+import { needsPackages, restartDirectory, restartLine, withInstall } from "./persist/restartLine";
 import { previewUrl, setPreviewPorts, startPreviewGateway } from "./preview/gateway";
 
 export default function App() {
@@ -219,17 +220,35 @@ server.listen(PORT, () => {
 		const meta = restored;
 		setRestored(null);
 		if (meta.openFile) void handleSelectFile(meta.openFile);
-		for (const server of meta.servers) {
-			if (!server.command) continue;
-			/* The line the restore is running was not typed into this pane, so nothing has recorded
-			   it. Put it where a typed line leaves it, or the next reading of the ports remembers
-			   the port with no command at all and the server does not survive the reload after this
-			   one. */
-			commandLineRef.current = server.command;
-			lastCommandRef.current = server.command;
-			void handleCommand(server.command + "\r").catch(() => undefined);
-		}
-	}, [restored, shellReady, handleSelectFile, handleCommand]);
+		void (async () => {
+			for (const server of meta.servers) {
+				if (!server.command) continue;
+				/* Only the part of the line that starts the server runs again (`restartLine`): the scaffold
+				   or the install in front of it was done before the reload, and typed again
+				   `create-next-app my-app && cd my-app && npm run dev` stops at the files the restore just
+				   wrote, and the `&&` never reaches the server. The copy holds no node_modules (see
+				   restartLine), so a project with a package.json installs its packages first. */
+				let line = restartLine(server.command);
+				const directory = restartDirectory(line);
+				if (container && directory !== null && needsPackages(line)) {
+					try {
+						/* the container answers a missing file with an empty string */
+						const manifest = await container.readFile((directory === "/" ? "" : directory) + "/package.json");
+						if (manifest.trim() !== "") line = withInstall(line);
+					} catch {
+						/* nothing there to install from */
+					}
+				}
+				/* The line the restore is running was not typed into this pane, so nothing has recorded
+				   it. Put it where a typed line leaves it, or the next reading of the ports remembers
+				   the port with no command at all and the server does not survive the reload after this
+				   one. */
+				commandLineRef.current = line;
+				lastCommandRef.current = line;
+				void handleCommand(line + "\r").catch(() => undefined);
+			}
+		})();
+	}, [restored, shellReady, handleSelectFile, handleCommand, container]);
 
 	if (!containerReady || !shellReady) {
 		return (

@@ -110,7 +110,10 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(handleSameOrigin(event, url));
     return;
   }
-  event.respondWith(fetch(event.request));
+  /* A request to another origin is not the gateway's. It is the container's own (npm's audit, Next's telemetry and version check go
+     out through the worker this service worker controls), and the browser makes it as it would without us: a refusal by CORS is then
+     the request's own failure, logged once as such, and not also an uncaught rejection of this worker and a FetchEvent that
+     "resulted in a network error response". */
 });
 
 /**

@@ -32,8 +32,8 @@
   about 30 s) is the regression guard for what Next.js needs from the guest: ALS isolation of
   overlapping requests native vs lowered, the lowering scope and kill switch, eval routing,
   fail-open reporting, `_idleStart` and Next's atomic timer group, graceful-fs stream
-  subclassing, the `next/font` transform, and shell streaming. Run it after touching any of
-  those; make a failing change fail it first. Scratch harnesses (`h/guest-eval.mts` runs one
+  subclassing, the `next/font` transform, shell streaming, the first-request fixes, and Tailwind under webpack (section 10). Run it
+  after touching any of those; make a failing change fail it first. `apps/playground`: `pnpm check:persist` (what a reload keeps and re-runs). Scratch harnesses (`h/guest-eval.mts` runs one
   guest file and prints what it logged; a node-free `vm` smoke of the built worker bundle) are
   not in the repo.
 
@@ -66,7 +66,8 @@
   behaves the same, and the persistent webpack cache (which uses `fs.WriteStream`, see below)
   was never exercised by them. The stock Next 16.4.6 scaffold (`create-next-app --yes`) sets
   `cacheComponents: true`, `partialPrefetching: true` and a `turbopack.rules` Tailwind loader in
-  `next.config.ts`, drops `postcss.config.mjs` and installs `@tailwindcss/turbopack`: stock
+  `next.config.ts`, drops `postcss.config.mjs` and installs `@tailwindcss/turbopack` (the container runs that rule on webpack, see
+  Tailwind below): stock
   dev/build use staged rendering (`runInSequentialTasks`, atomic timer groups, Date/Math.random
   trapping), which a non-stock harness never reaches. Witness the stock scaffold separately.
 
@@ -93,6 +94,32 @@
   `__INTERNAL_CUSTOM_TURBOPACK_BINDINGS` (25 raw binding functions, 19 Project and 3 Endpoint
   methods, re-requireable chunks). The project API Next consumes after `createProject` is 11+
   methods; it cannot be a Babel shim. Any claim must say "webpack under the hood".
+
+- **Tailwind under webpack.** The stock scaffold's only Tailwind wiring is `turbopack.rules` (`*.css` -> `@tailwindcss/turbopack`), which webpack
+  ignores: real Node 24 on `next dev --webpack` serves the stylesheet as written (38,756 bytes, `@import "tailwindcss"`, no utility), so the
+  container did too (the user's unstyled screenshot). Three parts make it work. (1) `source-patches.ts` adds the `turbopack.rules` items that name
+  loaders, have no `condition` and yield CSS (`as` absent or `*.css`) as `enforce: 'pre'` rules in `next/dist/build/webpack-config.js`, AFTER
+  `hasUserCssConfig` is decided (a user rule that matches CSS before that turns Next's own CSS support off). (2) `src/napi/tailwind-oxide` is
+  oxide's `Scanner` in JavaScript. (3) `src/napi/lightningcss` returns the CSS unchanged. Both are registered for the gnu and musl linux x64
+  packages (npm installs the gnu ones). Tailwind's own compiler runs unchanged in the guest (load 1.6 s, the scaffold's `globals.css` 0.2 s).
+  Do not judge the extractor by reading it: run the native Scanner and this one on the same project and diff the two CSS outputs (real Node,
+  `@tailwindcss/node` `compile`). That found `[&>*]:p-2` (`>` ended a word) and `{\"display\":\"inline-block\"}` (escaped JSON) missed; guard
+  section 10 holds both. `build-napi-guest.mjs` run through a symlinked `node_modules` rewrites only the path comments of `napi-canvas/sharp/sodium.ts`:
+  put those three back. Witnessed: Node-hosted `h/stock-serve.mts` on the container-made scaffold (`GET /` 200, `layout.css` 21,725 bytes with
+  `.flex`, no `@import`) and real Chrome (`main` `display: flex`, `h1` 30px/600, logo 100 px, 0 failed resources). Not run: `next build`, the
+  `@tailwindcss/postcss` route.
+
+- **Reloading :5173 restores a lossy copy.** The playground saves the container to IndexedDB per tab (`usePersistence.ts`, `persist/snapshot.ts`: text,
+  at most 2,000,000 characters, 120 files per 2 s pass in path order) and on reload writes it back and types each saved server's start line
+  again. In real Chrome: the copy of a scaffold (21,765 files) took ~14 min and `package.json` sorts after `node_modules`, so an early reload restored a
+  project with no `package.json`; after a COMPLETE copy `next dev` printed `Downloading swc package @next/swc-linux-x64-gnu` and died with `Script
+  execution timed out after 30000ms` (the 100 MB `.node` is over the limit, fonts and `.wasm` come back with other bytes); and the saved line
+  `npx create-next-app ... && cd my-app && npm run dev` re-ran the scaffold and stopped at `The directory my-app contains files that could conflict`.
+  Now `isBulk` paths (node_modules, .next, .cache, /.npm) are neither saved nor restored, the saver waits for the restore (it deleted stored files the
+  restore had not written yet), and the line typed again is `restartLine` (last command plus `cd`/`export`) with `npm install` in front when its
+  directory has a `package.json` (`persist/restartLine.ts`). Real Chrome: server back 41 s after a reload (28 s of it the install). `bsk` traps: `reload`
+  needs `--observation <id>` from `sync --json`; a hidden Agent Window leaves xterm's DOM rows empty, so read `term.buffer` through the React fiber; the
+  terminal is 21 columns wide there, so a text match on a typed line fails across a wrap.
 
 - `next build` history that still explains behavior: the static-generation worker is sent
   `nextConfig` through `child_process.fork().send()`, which defaults to `serialization:'json'` and
@@ -238,11 +265,11 @@
   `cd my-app && npm run dev` reaching `✓ Ready in 7.2s` with the preview link `:3000`, and the first `GET / 200` printed (3.0 min and
   2.8 min of Next's clock in two runs); and with the gateway changes above the stock page rendered in the preview tab (title `Create Next App`, 8 scripts, hydrated,
   0 failed resources, `layout.css` loaded; the request at 04:25:26 was answered at 05:06:12, `GET / 200 in 2.6min` by Next's clock;
-  Tailwind utilities not applied, Fast Refresh's WebSocket to `/_next/hmr` fails). A test page's root-relative files and links
+  Tailwind utilities not applied before the Tailwind bullet below, Fast Refresh's WebSocket to `/_next/hmr` fails). A test page's root-relative files and links
   (`/root.css`, `/root.js`, `/about`, `/contact`) worked in real Chrome with the final worker; a root-relative LINK to a 70 s
   page, history navigation and a remapped waiting page were checked in the vm harness only. Build in a browser: it FAILS at static generation with the stock config (see known-limitations: three runs, 5 and 1 workers, every page over
   Next's 60 s `staticPageGenerationTimeout`) and PASSES with `experimental.cpus: 1` + `staticPageGenerationTimeout: 1800` (route table, ~92 min,
-  warm cache); `npm start` of it rendered the page in the preview in ~3 min (hydrated, 0 failed resources). Not witnessed: Tailwind output under webpack.
+  warm cache); `npm start` of it rendered the page in the preview in ~3 min (hydrated, 0 failed resources).
   Final tree (the bytes published with the bullet above), served on :5173, real Chrome, one typed line, host load average about 25 to 50 (the 15-minute average read 47 afterwards): `running servers: 1` 55 s after the line,
   Preview clicked at 55 s, title `Create Next App` at 141 s (85 s after the click); `layout.css` and two fonts 49 s into the page's life, `webpack.js` 58 s,
   `page.js` and `main-app.js` 73 s; at 229 s `window.next.router` was set, React's `_reactListening` marker was on `document` and the dev overlay was present;
