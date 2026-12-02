@@ -1548,20 +1548,47 @@ BF.fs = function () {
    * still writes afterwards: a host never rechecks a descriptor it has already handed out.
    */
   /*
+   * The walk asks the file system about every directory above the name -- a call each, and with each one's own
+   * walk over the links on its way -- so a stat of a name eight directories deep paid for nine questions, which
+   * is what made every fs call cost a millisecond here: a compile makes tens of thousands of them, nearly all in
+   * the same few directories. What the walk can answer is only that a directory above the name is not
+   * searchable, so a chain it has just found searchable is not asked about again until something that could
+   * change it happens: in this guest (a chmod, a rename, a removal, a new link, a directory made -- the tables it
+   * keeps itself), or anywhere else in the file system, which the host's count of changes tells it (another
+   * process's chmod, the shell's, a removal; a write moves the count too, which only costs a walk). A walk that
+   * ends early, on a name that is not a directory, or that stops at the depth limit, learns nothing and keeps
+   * nothing.
+   */
+  var TRAVERSED = Object.create(null);
+  var TRAVERSED_STAMP = -1;
+  function forgetTraversed() {
+    TRAVERSED = Object.create(null);
+  }
+  /*
    * A name is reached through every directory above it, and a host needs the search bit -- 0o100 --
    * on each one of them: it is what makes a 0000 directory opaque, so that a stat, an open or a read
    * of a name inside it is refused however readable that name is on its own.
    */
   function requireTraverse(file, syscall, name) {
+    var stamp = typeof host.changeCount === 'function' ? host.changeCount() : -1;
+    if (stamp < 0 || stamp !== TRAVERSED_STAMP) {
+      TRAVERSED = Object.create(null);
+      TRAVERSED_STAMP = stamp;
+    }
     var at = P.dirname(toPathString(file));
+    var walked = [];
+    var reachedKnown = false;
     for (var hop = 0; hop < 64; hop++) {
+      if (TRAVERSED[at] === true) { reachedKnown = true; break; }
       var st = statFollowingLinks(at, syscall, nameOrPath(name, file));
       if (!st || st.type !== 'dir') return;
       if (at !== DEVICE_DIR && (modeBitsOf(st) & 0o100) === 0) throw fsError('EACCES', syscall, nameOrPath(name, file));
+      walked.push(at);
       var up = P.dirname(at);
-      if (up === at) return;
+      if (up === at) { reachedKnown = true; break; }
       at = up;
     }
+    if (reachedKnown) for (var i = 0; i < walked.length; i++) TRAVERSED[walked[i]] = true;
   }
 
   /*
@@ -1894,12 +1921,55 @@ BF.fs = function () {
     return new Dirent(name, parentPath, st.type === 'link' ? 'link' : (st.type === 'dir' ? 'dir' : isCharacterDevice(st) ? 'chr' : 'file'));
   }
 
+  /*
+   * A directory made, a name removed or moved, and a link made each change what the traverse cache above may hold, so
+   * every host call that does one empties it first. (A chmod and the link tables do the same where they are written.)
+   */
+  ['mkdir', 'rm', 'rename', 'setSymlink'].forEach(function (name) {
+    var original = host[name];
+    if (typeof original !== 'function') return;
+    host[name] = function () {
+      forgetTraversed();
+      return original.apply(host, arguments);
+    };
+  });
+
+  /*
+   * The bytes of a file cross the bridge as an ArrayBuffer: the host copies them into this heap once, and
+   * the guest hands its own back the same way. The base64 channel they used to cross on cost a loop over every
+   * 3 bytes in this engine in each direction -- about 2 ms per KB, which made every Buffer a compile read or
+   * wrote (webpack's sources and its output, Babel's plugins, a package's files) cost more than the work it
+   * was read for. A host without the binary channel is still answered through the base64 one.
+   */
+  function exactBuffer(bytes) {
+    return bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+      ? bytes.buffer
+      : bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+  }
+  function hostReadBytes(name) {
+    if (typeof host.readBytes === 'function') {
+      var whole = host.readBytes(name);
+      if (whole !== null) return new Uint8Array(whole);
+    }
+    return decodeBase64(host.readBase64(name));
+  }
+  function hostWriteBytes(name, bytes, mode) {
+    return typeof host.writeBytes === 'function'
+      ? host.writeBytes(name, exactBuffer(bytes), mode)
+      : host.writeBase64(name, encodeBase64(bytes), mode);
+  }
+  function hostAppendBytes(name, bytes) {
+    return typeof host.appendBytes === 'function'
+      ? host.appendBytes(name, exactBuffer(bytes))
+      : host.appendBase64(name, encodeBase64(bytes));
+  }
+
   function readBytesOf(file) {
     /* A host's readFileSync of a sparse file hands back its size in bytes, zeroes where nothing was
        written, so a whole read of one here is the file and not the parts it is held as. */
     var sparse = sparseAt(file);
     if (sparse !== undefined) return partsRead(sparse.parts, 0, sparse.size);
-    return decodeBase64(host.readBase64(bytesNameOf(file)));
+    return hostReadBytes(bytesNameOf(file));
   }
 
   function check(code, syscall, file, name) {
@@ -2020,13 +2090,13 @@ BF.fs = function () {
       /* An append puts its bytes at the end the file answers to, which for one held as parts is the
          end its parts give it and not the end of the empty file the system holds. */
       if (held === undefined) {
-        check(host.appendBase64(at, encodeBase64(bytes)), 'open', file, pathName(p));
+        check(hostAppendBytes(at, bytes), 'open', file, pathName(p));
         return;
       }
       var grown = { size: held.size + bytes.length, parts: partsWrite(held.parts, held.size, bytes) };
       if (partsAreWhole(grown.parts, grown.size)) {
         sparseDrop(at);
-        check(host.writeBase64(at, encodeBase64(grown.parts[0].bytes), mode), 'open', file, pathName(p));
+        check(hostWriteBytes(at, grown.parts[0].bytes, mode), 'open', file, pathName(p));
       } else {
         sparseSet(at, grown);
       }
@@ -2037,7 +2107,7 @@ BF.fs = function () {
        before the call -- a link to a name nothing has made yet is what makes that name. */
     /* The bytes are the whole of the file, so a hole the name had is gone with them. */
     sparseDrop(bytesNameOf(file, 'open', pathName(p)));
-    check(host.writeBase64(bytesNameOf(file, 'open', pathName(p)), encodeBase64(bytes), mode), 'open', file, pathName(p));
+    check(hostWriteBytes(bytesNameOf(file, 'open', pathName(p)), bytes, mode), 'open', file, pathName(p));
   };
 
   fs.appendFileSync = function (p, data, opts) {
@@ -2168,10 +2238,11 @@ BF.fs = function () {
      */
     var targetStat = statResolved(from);
     var carried = targetStat && targetStat.type === 'file' ? readBytesOf(from) : new Uint8Array(0);
-    var symlinkCode = host.writeBase64(to, encodeBase64(carried), 0o755);
+    var symlinkCode = hostWriteBytes(to, carried, 0o755);
     if (symlinkCode) throw symlinkError(symlinkCode, fromName, toName);
     SYMLINKS[to] = from;
     LINKTARGETS[to] = raw;
+    forgetTraversed();
     if (host.setSymlink) host.setSymlink(from, to);
   };
 
@@ -2203,6 +2274,7 @@ BF.fs = function () {
     var linkCode = host.writeBase64(to, raw, 0o644);
     if (linkCode) throw twoEndError(linkCode, 'link', fromName, toName);
     LINKS[to] = canonical;
+    forgetTraversed();
   };
 
   fs.readlinkSync = function (p) {
@@ -2489,7 +2561,7 @@ BF.fs = function () {
     /* The bytes go into what the destination names, not into the link standing there: a copy onto a
        link writes the target and leaves the link a link. */
     sparseDrop(bytesNameOf(dest));
-    var copyCode = host.writeBase64(bytesNameOf(dest), encodeBase64(readBytesOf(src)));
+    var copyCode = hostWriteBytes(bytesNameOf(dest), readBytesOf(src));
     if (copyCode) throw twoEndError(copyCode, 'copyfile', srcName, destName);
   };
 
@@ -2526,7 +2598,7 @@ BF.fs = function () {
     }
     if (!opts.force && statOf(dest)) throw fsError('EEXIST', 'cp', dest);
     sparseDrop(bytesNameOf(dest));
-    check(host.writeBase64(bytesNameOf(dest), encodeBase64(readBytesOf(src)), 0o644), 'cp', src);
+    check(hostWriteBytes(bytesNameOf(dest), readBytesOf(src), 0o644), 'cp', src);
   }
 
   fs.cpSync = function (src, dest, opts) {
@@ -2878,12 +2950,12 @@ BF.fs = function () {
       if (partsAreWhole(rec.parts, rec.size)) {
         var whole = rec.parts.length === 1 ? rec.parts[0].bytes : new Uint8Array(0);
         sparseDrop(rec.path);
-        check(host.writeBase64(rec.path, encodeBase64(whole)), syscall, rec.path);
+        check(hostWriteBytes(rec.path, whole), syscall, rec.path);
       } else {
         sparseSet(rec.path, { size: rec.size, parts: rec.parts });
       }
     } else {
-      check(host.writeBase64(rec.path, encodeBase64(rec.bytes)), syscall, rec.path);
+      check(hostWriteBytes(rec.path, rec.bytes), syscall, rec.path);
     }
     rec.dirty = false;
   }
@@ -3309,6 +3381,7 @@ BF.fs = function () {
     var bits = typeof mode === 'string' ? parseInt(mode, 8) : Number(mode);
     if (!isFinite(bits)) bits = 0;
     MODES[file] = (st.type === 'dir' ? 16384 : 32768) | (bits & 4095);
+    forgetTraversed();
     return st;
   }
 

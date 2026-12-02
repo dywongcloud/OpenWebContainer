@@ -7,7 +7,11 @@
  *   - timers carry `_idleStart`, and Next's atomic timer group (later timers get the first one's
  *     `_idleStart`) runs in one timers phase, ahead of an immediate the first timer armed;
  *   - `fs.WriteStream` / `fs.ReadStream` can be subclassed the way graceful-fs (webpack's file cache) does;
- *   - the `next/font` transform rewrites a font call into the stylesheet import next-font-loader reads.
+ *   - the `next/font` transform rewrites a font call into the stylesheet import next-font-loader reads;
+ *   - what the first request of `next dev` was made slow by stays fixed: the strict-mode scan is linear, the byte channel and the
+ *     file system's caches answer as the uncached code did (including after a change made from outside the guest), the stack
+ *     column cache follows a rewritten file, Next's own files are left unchanged only where that is what SWC would return, and
+ *     the two Next source patches apply exactly once.
  *
  * Usage (in packages/core): pnpm check:next-runtime       exits 1 when a check fails.
  */
@@ -15,6 +19,9 @@ import { transformSync } from '@babel/core';
 import { OpenWebContainer, setAsyncLowerer } from '../src/index';
 import { createBabelLowerer } from '../src/process/executors/node/runtime/babel-lowerer';
 import { createNextFontPlugin } from '../src/napi/next-swc/next-font';
+import { opensStrict } from '../src/process/executors/node/runtime/async-lowering';
+import { patchSource } from '../src/process/executors/node/runtime/source-patches';
+import { readFileSync } from 'node:fs';
 
 const failures: string[] = [];
 function check(name: string, ok: boolean, detail = ''): void {
@@ -211,6 +218,118 @@ export default function L() { return a.className + b.variable; }`).replace(/\\"/
     const all = arrivals.map((a) => a.text).join('');
     check('shell: the first line of a compound line\'s child arrives before the child ends', at('first') >= 0 && at('second') - at('first') > 1500, 'first at ' + at('first') + ' ms, second at ' + at('second') + ' ms');
     check('shell: the steps around the child are written once, in order', /\na\r?\n[\s\S]*first[\s\S]*second[\s\S]*\ndone/.test(all) && (all.match(/\ndone\r?\n/g) || []).length === 1);
+}
+
+// 9. what made the first request of `next dev` take tens of minutes stays fixed, and none of it changes an answer
+{
+    // 9a. the strict-mode scan is linear: a webpack-style body of many `/***/` marks that does not open with the directive. The
+    //     regular expression it replaced took 115 ms for 22 marks and doubled with every two more.
+    const wrapper = '(function (exports, require, module, __filename, __dirname) {';
+    const marks = wrapper + '/******/ (() => {\n' + '/***/ \n'.repeat(4000) + 'var x = 1;\n})();})';
+    const t0 = performance.now();
+    const marksOpen = opensStrict(marks);
+    const scanMs = performance.now() - t0;
+    check('strict scan: 4000 `/***/` marks are answered in linear time', !marksOpen && scanMs < 250, scanMs.toFixed(1) + ' ms');
+    check('strict scan: a directive after white space and comments opens the body',
+        opensStrict(wrapper + '\n /* a */ // b\n\t"use strict";\nvar x;') && opensStrict(wrapper + "'use strict';"));
+    check('strict scan: a directive that does not open the body does not count',
+        !opensStrict(wrapper + 'var a = 1; "use strict";') && !opensStrict(wrapper + '/* c */ function f() { "use strict"; }') && !opensStrict('(function() {"use strict";'));
+
+    // 9b. file bytes cross the bridge exactly: a whole file, a view into a larger buffer, an append, a copy, and the codes
+    const bytes = `
+const fs = require('fs');
+const all = Buffer.alloc(70000); for (let i = 0; i < all.length; i++) all[i] = (i * 31 + (i >> 8)) & 255;
+fs.writeFileSync('/t/bin', all);
+const same = Buffer.compare(fs.readFileSync('/t/bin'), all) === 0;
+const big = new Uint8Array(100); for (let i = 0; i < 100; i++) big[i] = 200 + (i % 50);
+fs.writeFileSync('/t/view', new Uint8Array(big.buffer, 10, 30));
+const v = fs.readFileSync('/t/view');
+const viewOk = v.length === 30 && v[0] === 210 && v[29] === 239;
+fs.appendFileSync('/t/view', Buffer.from([1, 2, 3]));
+const a = fs.readFileSync('/t/view');
+const appendOk = a.length === 33 && a[30] === 1 && a[32] === 3;
+fs.copyFileSync('/t/bin', '/t/bin2');
+const copyOk = Buffer.compare(fs.readFileSync('/t/bin2'), all) === 0;
+let eisdir = '', enoent = '';
+try { fs.writeFileSync('/t', new Uint8Array(1)); } catch (e) { eisdir = e.code; }
+try { fs.readFileSync('/t/none'); } catch (e) { enoent = e.code; }
+console.log('BYTES ' + [same, viewOk, appendOk, copyOk, eisdir, enoent].join(' '));
+console.log('GUEST_DONE');`;
+    check('byte channel: a 70 KB file, a view, an append and a copy are byte-exact; EISDIR and ENOENT are kept',
+        /BYTES true true true true EISDIR ENOENT/.test(await guest({ '/t/bytes.js': bytes }, '/t/bytes.js')));
+
+    // 9c. the file system's caches (a decoded listing, the directories found searchable) never answer for what has changed
+    const cache = `
+const fs = require('fs'); const cp = require('child_process'); const out = [];
+const t = (label, fn) => { try { out.push(label + '=' + fn()); } catch (e) { out.push(label + '=' + e.code); } };
+fs.mkdirSync('/t/d/sub', { recursive: true });
+fs.writeFileSync('/t/d/sub/f', 'one');
+t('size', () => fs.statSync('/t/d/sub/f').size);
+fs.rmSync('/t/d', { recursive: true });
+t('removed', () => fs.statSync('/t/d/sub/f').size);
+fs.mkdirSync('/t/d/sub', { recursive: true });
+fs.writeFileSync('/t/d/sub/f', 'twelve chars');
+t('recreated', () => fs.statSync('/t/d/sub/f').size);
+fs.renameSync('/t/d', '/t/e');
+t('old name', () => fs.statSync('/t/d/sub/f').size);
+t('new name', () => fs.statSync('/t/e/sub/f').size);
+for (const n of ['constructor', '__proto__', 'hasOwnProperty', 'toString']) { t('absent ' + n, () => fs.existsSync('/t/e/sub/' + n)); fs.writeFileSync('/t/e/sub/' + n, n); }
+t('listing', () => fs.readdirSync('/t/e/sub').sort().join(','));
+t('proto file', () => fs.readFileSync('/t/e/sub/__proto__', 'utf8'));
+fs.mkdirSync('/t/p/q', { recursive: true });
+t('before', () => fs.statSync('/t/p/q/f').size);
+fs.rmSync('/t/p', { recursive: true }); fs.writeFileSync('/t/p', 'x');
+t('dir became file', () => fs.statSync('/t/p/q/f').size);
+fs.mkdirSync('/t/D/sub', { recursive: true });
+t('warm', () => fs.statSync('/t/D/sub/x').size);
+cp.spawnSync('chmod', ['000', '/t/D/sub']);
+t('after a child chmod', () => fs.statSync('/t/D/sub/x').size);
+console.log('FSCACHE ' + out.join(' | '));
+console.log('GUEST_DONE');`;
+    const expected = 'size=3 | removed=ENOENT | recreated=12 | old name=ENOENT | new name=12 | absent constructor=false | absent __proto__=false | '
+        + 'absent hasOwnProperty=false | absent toString=false | listing=__proto__,constructor,f,hasOwnProperty,toString | proto file=__proto__ | '
+        + 'before=ENOENT | dir became file=ENOTDIR | warm=ENOENT | after a child chmod=EACCES';
+    const cacheText = (/FSCACHE (.*)/.exec(await guest({ '/t/cache.js': cache }, '/t/cache.js')) || [])[1];
+    check('fs caches: removal, recreation, rename, a dir replaced by a file, names like __proto__, and a chmod by a child process', cacheText === expected, String(cacheText));
+
+    // 9d. the stack-column cache follows a file that is rewritten between two errors (a stale cache reports line 3 of the old text)
+    const columns = `
+const fs = require('fs');
+const frame = (fn) => { try { fn(); } catch (e) { return String(e.stack).split('\\n')[1].trim(); } return 'no error'; };
+fs.writeFileSync('/t/v1.js', "function g(){ throw new Error('v1') }\\nmodule.exports = {g};\\n");
+const first = frame(() => require('/t/v1.js').g());
+fs.writeFileSync('/t/v1.js', "\\n\\n    function g(){  throw new Error('v2') }\\nmodule.exports = {g};\\n");
+delete require.cache['/t/v1.js'];
+const second = frame(() => require('/t/v1.js').g());
+console.log('COLUMNS ' + first + ' || ' + second);
+console.log('GUEST_DONE');`;
+    check('stack columns: the frames of a file read before and after it is rewritten', /COLUMNS at g \(\/t\/v1\.js:1:21\) \|\| at g \(\/t\/v1\.js:3:26\)/.test(await guest({ '/t/columns.js': columns }, '/t/columns.js')));
+
+    // 9e. Next's own files are left as they are only where SWC would return them as they are
+    const globals = readFileSync(new URL('../src/process/executors/node/runtime/guest/globals.ts', import.meta.url), 'utf8');
+    const from = globals.indexOf('/* OWC_NEXT_DIST_BEGIN */');
+    const to = globals.indexOf('/* OWC_NEXT_DIST_END */');
+    check('next/dist gate: the guest snippet is where this check looks for it', from > 0 && to > from);
+    const gate = new Function(globals.slice(from, to) + '\nreturn distPassesUnchanged;')() as (source: string, options: unknown) => boolean;
+    const optionsFor = (targets: unknown, filename = '/app/node_modules/next/dist/client/components/layout-router.js') =>
+        ({ filename, presets: [['next/babel', { 'preset-env': targets === undefined ? { modules: false } : { modules: 'commonjs', targets } }]] });
+    const NEXT_DEFAULT = ['chrome 111', 'edge 111', 'firefox 111', 'safari 16.4'];
+    check('next/dist gate: a Next file is left unchanged for Next\'s default browsers and for the server',
+        gate('var a = 1;', optionsFor(NEXT_DEFAULT)) && gate('var a = 1;', optionsFor(undefined)));
+    check('next/dist gate: it is transformed for an app that targets older browsers, and an app file always is',
+        !gate('var a = 1;', optionsFor(['chrome 80', 'safari 13'])) && !gate('var a = 1;', optionsFor(['safari 16'])) && !gate('var a = 1;', optionsFor(NEXT_DEFAULT, '/app/app/page.tsx')));
+    check('next/dist gate: a dynamic import() of a string is still transformed, a method named import is not one',
+        !gate('x = import("../pages/_error").then(f);', optionsFor(NEXT_DEFAULT)) && !gate("import(// c\n  '@v/hmr-client.ts').then(f)", optionsFor(NEXT_DEFAULT))
+        && gate('this._bfl_s.import(staticFilterData); import(spec).then(f);', optionsFor(NEXT_DEFAULT)));
+
+    // 9f. the two exact-text changes to Next's own files
+    const configShared = '/app/node_modules/next/dist/server/config-shared.js';
+    const reloader = '/app/node_modules/next/dist/server/dev/hot-reloader-webpack.js';
+    check('source patches: the dev MCP server is off by default', patchSource(configShared, 'a: 1,\nmcpServer: true,\nb: 2') === 'a: 1,\nmcpServer: false,\nb: 2');
+    check('source patches: text found twice, or in another file, is left alone',
+        patchSource(configShared, 'mcpServer: true, mcpServer: true,') === 'mcpServer: true, mcpServer: true,' && patchSource('/app/x.js', 'mcpServer: true,') === 'mcpServer: true,');
+    check('source patches: the MCP middleware is required when first used',
+        /get getMcpMiddleware/.test(patchSource(reloader, 'const _getmcpmiddleware = require("../mcp/get-mcp-middleware");')));
 }
 
 console.log(failures.length === 0 ? 'ALL CHECKS PASSED' : 'FAILED: ' + failures.join('; '));

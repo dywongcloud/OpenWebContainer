@@ -47,8 +47,51 @@ const DENIED = [
  *  heap at this size, so it is not run over such a file (its `eval`s are still routed). */
 const MAX_BYTES = 4 * 1024 * 1024;
 
-/** A CommonJS wrapper whose body opens with the 'use strict' directive. */
-const STRICT_MODULE = /^\(function \([^)]*\) \{(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n]*\n)*(?:'use strict'|"use strict")/;
+/** The characters a regular expression's `\s` matches. */
+function isSpaceCode(code: number): boolean {
+    return (code >= 9 && code <= 13) || code === 32 || code === 0xa0 || code === 0x1680 || (code >= 0x2000 && code <= 0x200a)
+        || code === 0x2028 || code === 0x2029 || code === 0x202f || code === 0x205f || code === 0x3000 || code === 0xfeff;
+}
+
+/**
+ * Whether a CommonJS wrapper's body opens with the 'use strict' directive: the wrapper's header, then white space and
+ * comments, then the directive. It is a scan, in time linear in the length of what it skips. The regular expression this
+ * replaces -- `^\(function \([^)]*\) \{(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n]*\n)*(?:'use strict'|"use strict")` -- backtracked through every
+ * way the `/***\/` marks of a bundled file could end a comment when the body did not open with the directive, and one 94 KB
+ * development bundle (`source-map08`) kept the host thread for more than three minutes. The two agree wherever the directive
+ * opens the body. They differ where the regex over-matched: a file that opens with a comment may have a later `*\/` followed by
+ * white space and a directive (inside an inner function, say), and the regex took that comment to end there and answered true;
+ * the scan answers false, which is what the question asks (6 such files among 32,489 in four `node_modules` trees, none in a
+ * stock Next.js app).
+ */
+export function opensStrict(script: string): boolean {
+    if (!script.startsWith('(function (')) return false;
+    const close = script.indexOf(')', 11);
+    if (close < 0 || !script.startsWith(') {', close)) return false;
+    let at = close + 3;
+    const end = script.length;
+    while (at < end) {
+        const code = script.charCodeAt(at);
+        if (isSpaceCode(code)) { at++; continue; }
+        if (code === 47) {
+            const next = script.charCodeAt(at + 1);
+            if (next === 42) {
+                const stop = script.indexOf('*/', at + 2);
+                if (stop < 0) return false;
+                at = stop + 2;
+                continue;
+            }
+            if (next === 47) {
+                const stop = script.indexOf('\n', at + 2);
+                if (stop < 0) return false;
+                at = stop + 1;
+                continue;
+            }
+        }
+        break;
+    }
+    return script.startsWith("'use strict'", at) || script.startsWith('"use strict"', at);
+}
 
 const ASYNC_WORD = /\basync\b|\bawait\b/;
 const EVAL_WORD = /\beval\b/;
@@ -223,7 +266,7 @@ export function createAsyncLowering(options: AsyncLoweringOptions): AsyncLowerin
         const lowered = options.lowerer('var __owcLowered = (' + script + '\n);', file);
         // no line break after the brace, so a lowered module keeps the lines of its source; and the helpers are
         // strict when the module is, or a plain async function would see the global object as its this
-        return '(function () {' + (STRICT_MODULE.test(script) ? '"use strict";' : '') + lowered + '\nreturn __owcLowered;\n})()';
+        return '(function () {' + (opensStrict(script) ? '"use strict";' : '') + lowered + '\nreturn __owcLowered;\n})()';
     };
 
     return {

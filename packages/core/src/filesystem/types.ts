@@ -54,6 +54,13 @@ export interface IFileSystem {
      * whole.
      */
     appendBytes?(path: string, data: Uint8Array, mode?: number): void;
+    /**
+     * How many times the files this file system holds have been changed through its own methods (a write, a removal, a rename, a
+     * mode, a time, a link), by anyone who can reach them. A reader that keeps something it read can keep it for as long as this
+     * number stays what it was; one that sees the number move asks again. An implementation that does not count leaves this out
+     * and is always asked.
+     */
+    readonly changeCount?: number;
     /** Records a symlink the guest created, so module resolution can follow it. */
     setSymlink?(target: string, linkPath: string): void;
     /** The path a symlinked prefix resolves to, or the path itself when no link covers it. */

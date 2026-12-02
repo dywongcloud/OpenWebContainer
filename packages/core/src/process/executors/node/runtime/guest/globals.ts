@@ -185,6 +185,33 @@ var NAPI_HOST = (function () {
      from loader.ts are in scope. */
   var babelBundle = null;
   var babelCore = null;
+  /* OWC_NEXT_DIST_BEGIN */
+  /* A file of Next's own compiled output, in whichever project directory the package was installed. */
+  var NEXT_DIST_FILE = /[\\/]node_modules[\\/]next[\\/]dist[\\/]/;
+  /* The oldest release of each browser that runs Next's compiled client code as it is written: it uses optional chaining,
+     class fields, private names and static blocks. Next's own default list (chrome 111, edge 111, firefox 111, safari 16.4) is
+     above all four; an app whose browserslist reaches further back has that code lowered for it, as SWC would. */
+  var NEXT_DIST_BROWSERS = { chrome: 94, edge: 94, firefox: 93, safari: 16.4 };
+  /* A dynamic import() of a string. Babel's CommonJS output turns it into a require, as SWC does, and webpack splits a
+     chunk at it when it is left as written; a method call (x.import(...)) is not one. */
+  var NATIVE_IMPORT = /(?<![.\w$])import\s*\(\s*(?:\/\/[^\n]*\n\s*)?['"]/;
+  function browsersRunDistAsIs(targets) {
+    if (targets === undefined || targets === null) return true;
+    if (!Array.isArray(targets)) return false;
+    for (var i = 0; i < targets.length; i++) {
+      var named = /^([a-z_]+) (\d+(?:\.\d+)?)$/.exec(String(targets[i]).trim());
+      if (named === null || !Object.prototype.hasOwnProperty.call(NEXT_DIST_BROWSERS, named[1])) return false;
+      if (parseFloat(named[2]) < NEXT_DIST_BROWSERS[named[1]]) return false;
+    }
+    return true;
+  }
+  function distPassesUnchanged(source, options) {
+    if (!options || typeof options.filename !== 'string' || !NEXT_DIST_FILE.test(options.filename)) return false;
+    var preset = options.presets && options.presets[0] && options.presets[0][1];
+    var env = preset && preset['preset-env'];
+    return browsersRunDistAsIs(env ? env.targets : undefined) && !NATIVE_IMPORT.test(String(source));
+  }
+  /* OWC_NEXT_DIST_END */
   function loadBabel() {
     if (babelBundle === null) {
       var parent = new Module(host.cwd() + '/x', null);
@@ -319,6 +346,17 @@ var NAPI_HOST = (function () {
        process that never loads the add-on does not pay for Next's bundled Babel bundle. */
     babel: {
       transform: function (source, options) {
+        /* Next's own compiled output is what SWC hands back as it came: it is already written for the browsers
+           and the Node versions Next supports. Next's loader still asks for it -- the client and shared sources
+           are on its include list, and a vendored bundle that mentions "use client" or next/dynamic passes its
+           force-transpile test -- and Next's whole Babel preset over it, inside this engine, was the dominant
+           cost of a first compile: a stock app sent it 449 files (4.9 MB of them Next's own, 5 KB the app's),
+           at 1 to 5 s a call and about 60 ms a KB. The next-swc shim still puts its label on a 'use client'
+           module of the server layer around what comes back. Two cases still go through Babel, as before: an app
+           that targets browsers older than that code runs on, and a file with a dynamic import() of a string. */
+        if (distPassesUnchanged(source, options)) {
+          return { code: String(source), map: undefined };
+        }
         var bundle = loadBabel();
         var opts = Object.assign({}, options, { cwd: host.cwd() });
         var result = babelCore.transformSync(String(source), opts);

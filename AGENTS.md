@@ -195,6 +195,32 @@
   request, which was longer). Take a screenshot first (it forces a paint) and read
   the scrollback by wheel-scrolling `.xterm-screen`. `bsk press Ctrl+C` needs a fresh `sync --json` observation and context.
 
+- **First-request cost of `next dev` (measured 2026-12-01, host load 50 to 200; the fixes and `check:next-runtime` section 9 ship with this bullet).**
+  Published ea2baf8, stock scaffold, Node harness, no profiler: `✓ Ready` at 270 s, 508 s inside ONE `compileCjs` call (`lowerModule` of
+  `next/dist/compiled/source-map08/source-map.js`, 94 KB: `STRICT_MODULE` backtracked over its `/***/` marks, and the host thread, so the whole
+  container, is frozen while it runs) before `○ Compiling /page` at 902 s; the request was then ended by the container's own 30-minute limit
+  (`host-http.ts REQUEST_TIMEOUT_MS`: a 500 with the 30-byte body `request to port 3000 timed out`, at 1,855 s and 1,586 CPU seconds) with the guest
+  still compiling. The same harness on the fixed tree answered `GET /` 200 (13,885 bytes) 340 s after the request, in 142 CPU seconds.
+  Rules: (1) a regular expression run over module source must be linear (`opensStrict` in `async-lowering.ts` is a scan; it agrees with the old regex
+  wherever the directive opens the body, and answers false where the regex over-matched: 6 files of 32,489 in four `node_modules` trees, none in a stock
+  app); (2) do NOT profile with a guest stack sampler: `new Error().stack` asks the host `columnOf` per frame, so a sampled run spent about two thirds
+  of its CPU in the profiler; use `node --cpu-prof` plus per-host-call counters (a `globalThis.__owcHostStats` wrapper in `host-bridge.ts define()`),
+  run baseline and change at the same time, compare phases and CPU seconds, not wall totals; (3) ZenFS decodes a directory's whole JSON listing for every
+  path component (a `statPath` of a deep file in a 350-package `node_modules` was 9.7 ms): `zenfs-listing.ts` keeps the decode per stored array, valid
+  because every write this project makes replaces the array (ZenFS's own `r+` descriptor can overwrite one in place; none is opened over a directory or
+  inode here); `OWC_NO_LISTING_CACHE=1` is the A/B switch; (4) `columnOf` (process.ts) keeps each file's lines and frame columns while
+  `IFileSystem.changeCount` (a process-wide count of ZenFS mutations) is unchanged; a file system without one is asked for size and mtime on every call;
+  (5) `next/dist` files are returned unchanged by `NAPI_HOST.babel.transform` (the shim still labels `use client` modules) unless the app's browser targets
+  reach back before chrome/edge 94, firefox 93 or safari 16.4, or the file has a dynamic `import()` of a string (Babel turns it into a require, as SWC does);
+  Next's loader sends 449 files, 4.9 MB, per stock compile and the guest Babel costs 1 to 5 s a call; the gate is the `OWC_NEXT_DIST` snippet in
+  `guest/globals.ts`, which the guard evaluates; (6) file bytes cross the bridge as `ArrayBuffer` (`host.readBytes/writeBytes/appendBytes`; base64 loops in
+  QuickJS cost about 2 ms per KB), and `requireTraverse` keeps the directories it found searchable while the guest's own tables and `host.changeCount()` are
+  unchanged; (7) `source-patches.ts` is the one place that edits Next's files (exact text, once): `experimental.mcpServer` is false by default there;
+  `useTypeScriptCli: true` (a `tsc --showConfig` child, about 8 CPU-seconds) is left alone. Real-Chrome drivers: a hidden Agent Window stops repainting xterm
+  and `bsk screenshot` times out, so type ONE line (`... create-next-app ... && cd my-app && npm run dev`), read the header's `running servers: N` and the
+  `Preview :3000` link from `bsk sync`, the preview tab's title from `bsk tab list`, and parse `bsk sync --json` with `strict=False`; pre-warm Vite
+  (`--force` reloads the first page and swallows typed text).
+
 - **Status, only what was witnessed** (details in the commit bodies). Harness app, non-stock config, JIT source
   import: default `next build` with no flag exits 0 with a `Route (app)` table (2963 s), `next start` on that output
   serves `/` 200 and `/nope` 404. Stock `create-next-app --yes` scaffold (`cacheComponents: true`), JIT source import in
@@ -216,4 +242,11 @@
   (`/root.css`, `/root.js`, `/about`, `/contact`) worked in real Chrome with the final worker; a root-relative LINK to a 70 s
   page, history navigation and a remapped waiting page were checked in the vm harness only. Build in a browser: it FAILS at static generation with the stock config (see known-limitations: three runs, 5 and 1 workers, every page over
   Next's 60 s `staticPageGenerationTimeout`) and PASSES with `experimental.cpus: 1` + `staticPageGenerationTimeout: 1800` (route table, ~92 min,
-  warm cache); `npm start` of it rendered the page in the preview in ~3 min (hydrated, 0 failed resources). Not witnessed: Tailwind output under webpack. Do not claim more.
+  warm cache); `npm start` of it rendered the page in the preview in ~3 min (hydrated, 0 failed resources). Not witnessed: Tailwind output under webpack.
+  Final tree (the bytes published with the bullet above), served on :5173, real Chrome, one typed line, host load average about 25 to 50 (the 15-minute average read 47 afterwards): `running servers: 1` 55 s after the line,
+  Preview clicked at 55 s, title `Create Next App` at 141 s (85 s after the click); `layout.css` and two fonts 49 s into the page's life, `webpack.js` 58 s,
+  `page.js` and `main-app.js` 73 s; at 229 s `window.next.router` was set, React's `_reactListening` marker was on `document` and the dev overlay was present;
+  one failed resource, `/__nextjs_font/geist-latin.woff2` 403 at 229 s, NOT diagnosed (Next's `block-cross-site-dev.js` is where a dev resource gets a 403, but
+  a same-origin font GET sends no `Origin`; Vite answers that URL 200 text/html, so the 403 came from the container's server; overlay font only). The two runs
+  before it, on earlier revisions of the same change (load average above 100 and 80 to 100), took 36 s / 89 s and 56 s / 2 min 1 s. The earlier "hydrated" flags above came from a weak check
+  (`window.next` or `__next_f` present), not from these markers. Do not claim more.

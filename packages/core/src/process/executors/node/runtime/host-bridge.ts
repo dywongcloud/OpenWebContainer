@@ -7,6 +7,7 @@ import type { MaybeAsync } from './capabilities/dispatch';
 import { installWasmBridge } from './wasm-host';
 
 import { getAsyncLowering } from './async-lowering';
+import { patchSource } from './source-patches';
 
 export interface HostBridgeDeps {
     fileSystem: IFileSystem;
@@ -187,11 +188,63 @@ export function installHostBridge(context: QuickJSContext, deps: HostBridgeDeps)
         const bytes = deps.fileSystem.readBytes(text(path));
         return bytes ? bytesToBase64(bytes) : undefined;
     })));
+    /*
+     * The same bytes as a guest ArrayBuffer: `newArrayBuffer` copies them into the guest heap once, in place of a
+     * base64 encode here and a decode loop in the guest engine, which cost about 2 ms per KB in the direction that
+     * matters. Null when there is nothing to read, as readBase64 answers.
+     */
+    define('readBytes', (path) => {
+        const bytes = safeRead(() => deps.fileSystem.readBytes(text(path)));
+        if (!bytes) return context.null;
+        const whole = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+            ? bytes.buffer as ArrayBuffer
+            : bytes.slice().buffer as ArrayBuffer;
+        return context.newArrayBuffer(whole);
+    });
+    /** The bytes of a guest ArrayBuffer, copied out of the guest heap into a host buffer the file system may keep. */
+    const bytesOf = (handle: QuickJSHandle): Uint8Array => {
+        const lifetime = context.getArrayBuffer(handle);
+        const copy = new Uint8Array(lifetime.value.length);
+        copy.set(lifetime.value);
+        lifetime.dispose();
+        return copy;
+    };
+    define('writeBytes', (path, data, mode) => {
+        const bytes = bytesOf(data);
+        return context.newString(guardFs(() => {
+            const file = text(path);
+            requireParentDirectory(file);
+            if (deps.fileSystem.statPath(file)?.type === 'dir') throw new FsCodeError('EISDIR');
+            deps.fileSystem.writeBytes(file, bytes, optionalMode(mode));
+        }));
+    });
+    define('appendBytes', (path, data, mode) => {
+        const bytes = bytesOf(data);
+        return context.newString(guardFs(() => {
+            const file = text(path);
+            if (deps.fileSystem.statPath(file)?.type === 'dir') throw new FsCodeError('EISDIR');
+            if (deps.fileSystem.appendBytes) {
+                deps.fileSystem.appendBytes(file, bytes, optionalMode(mode));
+                return;
+            }
+            const existing = deps.fileSystem.readBytes(file) ?? new Uint8Array(0);
+            const merged = new Uint8Array(existing.length + bytes.length);
+            merged.set(existing, 0);
+            merged.set(bytes, existing.length);
+            deps.fileSystem.writeBytes(file, merged, optionalMode(mode));
+        }));
+    });
     define('statJSON', (path) => nullable(safeRead(() => {
         const stat = deps.fileSystem.statPath(text(path));
         return stat ? JSON.stringify(stat) : undefined;
     })));
     define('readdirJSON', (path) => context.newString(JSON.stringify(deps.fileSystem.readdirNames(text(path)) ?? [])));
+    /*
+     * The file system's count of changes, or -1 when it keeps none. The guest keeps the directories it has found searchable only
+     * while this number is what it was when it looked, so a mode, a name or a link changed from outside this guest -- another
+     * process, the shell, the host -- is seen at once and not after a timer.
+     */
+    define('changeCount', () => context.newNumber(typeof deps.fileSystem.changeCount === 'number' ? deps.fileSystem.changeCount : -1));
     /*
      * The mode a new name is created with, when the guest asked for one. Node masks a mode with the
      * process umask and applies it only when the name is created, never to one already there, and
@@ -352,7 +405,7 @@ export function installHostBridge(context: QuickJSContext, deps: HostBridgeDeps)
         const name = text(file);
         /* A `.ts` is compiled as the source Node compiles: its types are erased first, in require()
            as in import. Every other name is compiled exactly as it was written. */
-        const body = deps.resolver.stripTypes(text(src), name);
+        const body = patchSource(name, deps.resolver.stripTypes(text(src), name));
         const wrapped = '(function (exports, require, module, __filename, __dirname) {' + body + '\n})';
         const lowering = lowersHere ? getAsyncLowering() : undefined;
         const lowered = lowering === undefined ? wrapped : lowering.lowerModule(wrapped, name);

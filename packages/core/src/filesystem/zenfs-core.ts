@@ -260,8 +260,19 @@ function requirePathWithinLimits(path: string): void {
     }
 }
 
+/**
+ * How many times the file system has been changed through `ZenFSCore`'s methods. ZenFS keeps one root for the whole process (the
+ * `fs` it exports), so the count is the process's and not one instance's: a write made through a second instance moves it for the
+ * first, which a reader that keeps what it read from that root relies on.
+ */
+let changes = 0;
+
 export class ZenFSCore implements IFileSystem {
     private fs: typeof fs;
+
+    get changeCount(): number {
+        return changes;
+    }
 
     constructor() {
         installPrototypeNameFix();
@@ -277,6 +288,7 @@ export class ZenFSCore implements IFileSystem {
         return this.fs.readFileSync(path);
     }
     writeBuffer(path: string, buffer: Buffer): void {
+        changes++;
         requirePathWithinLimits(path);
         return this.fs.writeFileSync(path, buffer);
     }
@@ -285,6 +297,7 @@ export class ZenFSCore implements IFileSystem {
     }
 
     writeFile(path: string, content: string): void {
+        changes++;
         requirePathWithinLimits(path);
         this.fs.writeFileSync(path, content,{encoding:'utf-8'});
     }
@@ -300,6 +313,7 @@ export class ZenFSCore implements IFileSystem {
     }
 
     deleteFile(path: string, recursive = false): void {
+        changes++;
         this.fs.rmSync(path, {
             recursive
         });
@@ -399,11 +413,13 @@ export class ZenFSCore implements IFileSystem {
      * `drwxr-xr-x`.
      */
     createDirectory(path: string, mode?: number): void {
+        changes++;
         requirePathWithinLimits(path);
         this.fs.mkdirSync(path, { recursive: true, mode: (mode === undefined ? 0o777 : mode & 0o7777) & ~0o022 });
     }
 
     deleteDirectory(path: string): void {
+        changes++;
         this.fs.rmdirSync(path);
     }
 
@@ -422,6 +438,7 @@ export class ZenFSCore implements IFileSystem {
     private symlinkTargets = new Map<string, string>();
 
     setSymlink(target: string, linkPath: string): void {
+        changes++;
         this.symlinkTargets.set(this.normalizePath(linkPath), this.normalizePath(target));
     }
 
@@ -474,6 +491,7 @@ export class ZenFSCore implements IFileSystem {
     }
 
     writeBytes(path: string, data: Uint8Array, mode?: number): void {
+        changes++;
         requirePathWithinLimits(path);
         this.fs.writeFileSync(path, data, mode === undefined ? undefined : { mode: mode & 0o7777 });
         /* writeFileSync creates 0o644 whatever its mode option says, and a global bin shim's
@@ -486,6 +504,7 @@ export class ZenFSCore implements IFileSystem {
 
     /** The real mode bits a shell chmod set, observable by statPath and by git. */
     chmodPath(path: string, mode: number): void {
+        changes++;
         requirePathWithinLimits(path);
         this.fs.chmodSync(path, mode & 0o7777);
     }
@@ -496,6 +515,7 @@ export class ZenFSCore implements IFileSystem {
        file already had were written again on every call. The size is read once and the new bytes
        are written at it, which leaves the ones already there untouched. */
     appendBytes(path: string, data: Uint8Array, mode?: number): void {
+        changes++;
         requirePathWithinLimits(path);
         /* 'a+' is the flag an append is: it opens the name, seeks to the end of what is already
            there and writes, so a name that is not there yet is made the way `writeBytes` makes it. */
@@ -503,10 +523,12 @@ export class ZenFSCore implements IFileSystem {
     }
 
     removePath(path: string, recursive = false): void {
+        changes++;
         this.fs.rmSync(path, { recursive, force: false });
     }
 
     renamePath(from: string, to: string): void {
+        changes++;
         /* ZenFS renames a file and refuses a directory, so a directory is moved one entry at a
            time: the tree a host moves with a single rename(2). */
         if (this.fs.statSync(from)?.isDirectory()) {
@@ -517,6 +539,7 @@ export class ZenFSCore implements IFileSystem {
     }
 
     private moveDirectory(from: string, to: string): void {
+        changes++;
         const stat = this.fs.statSync(from);
         this.fs.mkdirSync(to, { recursive: true, mode: stat.mode & 0o7777 });
         for (const name of this.fs.readdirSync(from)) {
@@ -526,6 +549,7 @@ export class ZenFSCore implements IFileSystem {
     }
 
     utimes(path: string, mtimeMs: number): void {
+        changes++;
         const at = new Date(mtimeMs);
         this.fs.utimesSync(path, at, at);
     }

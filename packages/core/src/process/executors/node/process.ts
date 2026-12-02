@@ -218,6 +218,8 @@ let lastQuickJs: QuickJSAsyncWASMModule | undefined;
  * anything -- starts the stretch again each time and is never stopped by it.
  */
 const DEFAULT_GUEST_BUDGET_MS = 30_000;
+/** How many characters of source the stack-column cache holds before it starts over. */
+const COLUMN_SOURCE_CHARS = 64 * 1024 * 1024;
 
 /** Microseconds on the clock V8 writes a profile's timestamps in: whole microseconds since the epoch. */
 function profileMicros(): number {
@@ -1786,6 +1788,9 @@ export class NodeProcess extends Process {
     private guestSuspended = false;
     private guestWaiting: (() => void | Promise<void>)[] = [];
     /** Milliseconds of guest execution with no host call in it before the guest is stopped; 0 is none. */
+    /** The sources `columnOf` has read: split into lines, with the columns already worked out for them. */
+    private columnSources = new Map<string, { size: number; mtimeMs: number; changes: number | undefined; lines: string[]; columns: Map<number, number> }>();
+    private columnSourceChars = 0;
     private guestBudgetMs: number;
     /**
      * Milliseconds after which the spawn that started this process kills it, 0 for a spawn with no
@@ -2880,14 +2885,47 @@ export class NodeProcess extends Process {
                    virtual filesystem holds: `readFile` reports that by throwing, and building an
                    Error must not die in its own stack formatter. Keep the column the engine gave,
                    as the note above says for any file this process cannot read. */
-                let source: string | undefined;
-                try {
-                    source = this.fileSystem.readFile(path);
-                } catch {
-                    return column;
+                /* Every Error a program makes asks this for each frame of its stack, and a compile makes thousands, in the
+                   same few bundles: reading and splitting a megabyte of source for each frame cost about 11 ms a call and
+                   was the most expensive host call of a development server's first request. A file is read and split
+                   once for as long as its size and modification time stay what they were -- asked about again only when
+                   the file system has changed since they were last checked -- and the column of a frame once worked
+                   out is kept with it. */
+                const changes = this.fileSystem.changeCount;
+                let entry = this.columnSources.get(path);
+                if (entry === undefined || changes === undefined || entry.changes !== changes) {
+                    let stat: PathStat | undefined;
+                    try {
+                        stat = this.fileSystem.statPath(path);
+                    } catch {
+                        return column;
+                    }
+                    if (stat === undefined || stat.type !== 'file') return column;
+                    if (entry === undefined || entry.size !== stat.size || entry.mtimeMs !== stat.mtimeMs) {
+                        let source: string | undefined;
+                        try {
+                            source = this.fileSystem.readFile(path);
+                        } catch {
+                            return column;
+                        }
+                        if (source === undefined) return column;
+                        if (this.columnSourceChars + source.length > COLUMN_SOURCE_CHARS) {
+                            this.columnSources.clear();
+                            this.columnSourceChars = 0;
+                        }
+                        entry = { size: stat.size, mtimeMs: stat.mtimeMs, changes, lines: source.split('\n'), columns: new Map() };
+                        this.columnSourceChars += source.length;
+                        this.columnSources.set(path, entry);
+                    } else {
+                        entry.changes = changes;
+                    }
                 }
-                if (source === undefined) return column;
-                return nodeColumn((source.split('\n')[line - 1] ?? '').replace(/\t/g, ' '), column);
+                const key = line * 4294967296 + column;
+                const known = entry.columns.get(key);
+                if (known !== undefined) return known;
+                const answered = nodeColumn((entry.lines[line - 1] ?? '').replace(/\t/g, ' '), column);
+                if (entry.columns.size < 4096) entry.columns.set(key, answered);
+                return answered;
             },
             onHostCall: () => {
                 yieldVmSlice(this.capabilityContext);

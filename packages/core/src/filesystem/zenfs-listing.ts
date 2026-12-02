@@ -124,6 +124,58 @@ type CommitNewSync = (this: StoreFsInternals, path: string, type: number, mode: 
 type Rename = (this: StoreFsInternals, oldPath: string, newPath: string) => Promise<void>;
 type RenameSync = (this: StoreFsInternals, oldPath: string, newPath: string) => void;
 
+/*
+ * A name is looked up by walking the path from the root, and for every directory on the way the package decodes the
+ * directory's whole listing again -- a JSON parse that makes a bigint of every entry. A path eight directories deep, in a
+ * tree whose node_modules holds hundreds of packages, cost a millisecond or more; a compile does tens of thousands of
+ * lookups, and decoding listings was the largest cost of the host's own work while a development server started.
+ *
+ * What a lookup reads are two arrays the store holds, the directory's inode and its listing, and every write this project
+ * makes replaces one rather than changing it in place: a directory that changes is written as a new array
+ * (`encodeDirListing`, `serialize`), and a rolled-back transaction puts the old array back. (ZenFS's own `r+` file descriptor
+ * can overwrite a stored array in place; nothing here opens one over a directory or an inode: the guest's write to a directory
+ * is EISDIR, and `writeBytes` and `appendBytes` look at the type first.) So what an array decodes to is kept against the array
+ * itself, and is gone when the array is. `OWC_NO_LISTING_CACHE=1` in the environment turns the cache off, for comparing a run
+ * with and without it.
+ */
+const listingCacheOff = typeof process !== 'undefined' && process.env !== undefined && process.env.OWC_NO_LISTING_CACHE === '1';
+const decodedListings = new WeakMap<Uint8Array, Listing>();
+const inodeDataIds = new WeakMap<Uint8Array, bigint>();
+
+function listingOfBytes(bytes: Uint8Array): Listing {
+    let listing = decodedListings.get(bytes);
+    if (listing === undefined) {
+        listing = decodeDirListing(bytes) as Listing;
+        decodedListings.set(bytes, listing);
+    }
+    return listing;
+}
+
+function dataIdOfInodeBytes(bytes: Uint8Array): bigint {
+    let id = inodeDataIds.get(bytes);
+    if (id === undefined) {
+        id = new Inode(bytes).data;
+        inodeDataIds.set(bytes, id);
+    }
+    return id;
+}
+
+/** The inode number of `path`, by the same walk the package makes, reading each directory through the cache. */
+function lookupSync(fs: StoreFsInternals, tx: ListingTransaction, path: string, syscall: string): bigint {
+    if (path === '/') return rootIno;
+    const { dir, base } = splitPath(path);
+    const parentIno = dir === '/' ? rootIno : lookupSync(fs, tx, dir, syscall);
+    const data = dataIdOfInodeBytes(fs.getSync(tx, parentIno, dir, syscall));
+    const listing = listingOfBytes(fs.getSync(tx, data, dir, syscall));
+    if (!hasOwn(listing, base)) throw ErrnoError.With('ENOENT', joinPath(dir, base), syscall);
+    return listing[base]!;
+}
+
+/** A path the cached walk answers: absolute, with no empty part, and not the root. */
+function plainPath(path: string): boolean {
+    return path.length > 1 && path.charCodeAt(0) === 47 && path.charCodeAt(path.length - 1) !== 47 && path.indexOf('//') < 0;
+}
+
 let installed = false;
 
 /**
@@ -149,6 +201,7 @@ export function installPrototypeNameFix(): void {
 
     const findInodeSync = proto._findInodeSync as FindInodeSync;
     const fixedFindInodeSync: FindInodeSync = function (tx, path, syscall, visited) {
+        if (!listingCacheOff && plainPath(path) && (visited === undefined || visited.size === 0)) return lookupSync(this, tx, path, syscall);
         const { dir, base } = splitPath(path);
         if (!inheritedName(base)) return findInodeSync.call(this, tx, path, syscall, visited);
         const parent = dir === '/'
