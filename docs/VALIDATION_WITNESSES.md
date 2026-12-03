@@ -106,7 +106,7 @@ CHECK PASS T3: a host request reaches the guest through the NEW token -- 200 BRI
 
 The gateway in W3 was replaced between the first and second EXPOSE with a different token; the
 same `OpenWebContainer` reconnected through `configureGateway` without being recreated. This is a
-Node-hosted container witness, NOT a browser page surviving a gateway restart without a reload.
+Node-hosted container witness; the bounded browser no-reload witness is W10, not W3.
 
 ## W4 / W5 — types and bundles
 
