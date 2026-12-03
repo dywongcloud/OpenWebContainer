@@ -5,6 +5,7 @@
 import { classifyAddress, parseRule, Policy, ruleMatches } from '../src/policy.ts';
 import { checkRequest, hostAllowed, isLoopbackPeer, newToken, originAllowed, parseHostHeader, tokenMatches } from '../src/access.ts';
 import { optionsFromEnvironment } from '../src/config.ts';
+import { createGateway } from '../src/server.ts';
 
 const failures: string[] = [];
 function check(name: string, ok: boolean, detail = ''): void {
@@ -116,6 +117,19 @@ check('a rule with a bad prefix length is rejected', threw !== '', threw);
 threw = '';
 try { new Policy({ allow: ['db.example.com:70000'] }); } catch (error) { threw = (error as Error).message; }
 check('a rule with a bad port is rejected', threw !== '', threw);
+
+// ---- rules mean what the operator wrote: a malformed one is an error at start-up, never a wider rule
+function throws(run: () => unknown): string { try { run(); return ''; } catch (error) { return (error as Error).message; } }
+check('rule: an empty prefix length ("10.0.0.0/") is refused, not read as /0 (every address)', throws(() => parseRule('10.0.0.0/:5432')).includes('prefix length'), throws(() => parseRule('10.0.0.0/:5432')));
+check('rule: a non-numeric prefix length is refused', throws(() => parseRule('10.0.0.0/x:5432')).includes('prefix length'));
+check('rule: a bare number ("2222", what a comma list in an environment variable leaves) is refused as a host', throws(() => parseRule('2222')).includes('is a number'), throws(() => parseRule('2222')));
+check('rule: a deny list cut at a comma fails the policy instead of leaving a port open', throws(() => new Policy({ deny: '10.0.0.5:22,2222'.split(',') })) !== '');
+const plus = parseRule('10.0.0.5:22+2222');
+same('rule: ports of one rule are separated by "+" (22, 2222, not 23)', [ruleMatches(plus, 'x', '10.0.0.5', 22), ruleMatches(plus, 'x', '10.0.0.5', 2222), ruleMatches(plus, 'x', '10.0.0.5', 23)], [true, true, false]);
+for (const token of ['abc/def==', 'short', 'has space has space has space', 'a:b:c:d:a:b:c:d:a:b:c:d:a:b:c:d']) {
+	check(`token: "${token.slice(0, 18)}" cannot be offered as a WebSocket subprotocol, so the gateway refuses to start with it`, throws(() => createGateway({ token })).includes('WebSocket subprotocol'));
+}
+check('token: a base64url token of 43 characters is accepted', throws(() => createGateway({ token: newToken() })) === '');
 
 // ---- the machine's own addresses are the machine, whatever class they look like
 const mine = new Policy({ ownAddresses: () => ['93.184.216.34', '2606:4700:4700::1111'] });

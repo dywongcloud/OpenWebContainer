@@ -5,6 +5,7 @@
 import http from 'node:http';
 import net from 'node:net';
 import { once } from 'node:events';
+import { createHash } from 'node:crypto';
 import { OpenWebContainer } from '../src/index.ts';
 import { createGateway, type Gateway } from '../../gateway/src/server.ts';
 
@@ -205,6 +206,42 @@ s.on('close', () => { order.push('close'); console.log('order', order.join(','))
 s.on('error', (e) => order.push('error:' + e.code));
 `);
     check('a server that writes and closes at once: connect, data, end, close in that order', line(output, 'order') === 'order connect,data:banner,end,close', line(output, 'order') || output.slice(0, 200));
+    await container.dispose();
+    serverBehaviour = (socket) => { socket.pipe(socket); };
+}
+
+// ---- a burst from a server that speaks first: several frames long, a reader attached in the same tick as connect(), byte-exact every time
+{
+    const sizes = [70000, 130000, 200000, 262144, 300000, 1048576];
+    const reps = 6;
+    const pattern = (size: number): Buffer => { const buffer = Buffer.alloc(size); for (let at = 0; at < size; at++) buffer[at] = (at * 7 + (at >>> 16)) & 255; return buffer; };
+    let accepted = 0;
+    serverBehaviour = (socket) => { const size = sizes[Math.floor(accepted++ / reps)] ?? 1; socket.end(pattern(size)); };
+    const { output, container } = await guest(`
+const net = require('net'), crypto = require('crypto');
+const sizes = ${JSON.stringify(sizes)}, reps = ${reps};
+function once() {
+  return new Promise((resolve) => {
+    const hash = crypto.createHash('sha256'); let length = 0, chunks = 0;
+    const s = net.connect({ host: 'host.docker.internal', port: ${targetPort} });
+    s.on('data', (d) => { hash.update(d); length += d.length; chunks++; });
+    s.on('error', (e) => resolve('error ' + e.code));
+    s.on('close', () => resolve(length + ' ' + chunks + ' ' + hash.digest('hex')));
+  });
+}
+(async () => {
+  for (const size of sizes) for (let r = 0; r < reps; r++) console.log('burst', size, r, await once());
+  console.log('GUEST_DONE');
+})();
+`, { bound: 120000 });
+    let wrong = 0;
+    const lines = output.split('\n').filter((entry) => entry.startsWith('burst '));
+    for (const entry of lines) {
+        const [, size, , length, , digest] = entry.split(' ');
+        const expected = createHash('sha256').update(pattern(Number(size))).digest('hex');
+        if (Number(length) !== Number(size) || digest !== expected) wrong++;
+    }
+    check('server-first bursts of 70 KB to 1 MiB (36 connections) arrive byte-exact with a reader attached at once', lines.length === sizes.length * reps && wrong === 0, `${lines.length} runs, ${wrong} wrong; ${lines.find((entry) => !entry.endsWith(entry.split(' ')[5] ?? '')) ?? ''}`);
     await container.dispose();
     serverBehaviour = (socket) => { socket.pipe(socket); };
 }

@@ -37,6 +37,8 @@ export interface Limits {
 	/** Name lookups running at once in all sessions, and waiting behind them (a lookup that cannot start waits; it is not refused). */
 	maxLookupsRunning: number;
 	maxLookupsWaiting: number;
+	/** Name lookups one session may have outstanding, counted until the lookup really ends (a flood of slow names must not queue everyone else out). */
+	maxLookupsPerSession: number;
 	/** Open upstream TCP sockets in all sessions, and to one destination address and port. */
 	maxUpstreamSockets: number;
 	maxPerDestination: number;
@@ -60,6 +62,7 @@ export const DEFAULT_LIMITS: Limits = {
 	maxResolves: 32,
 	maxLookupsRunning: 4,
 	maxLookupsWaiting: 256,
+	maxLookupsPerSession: 8,
 	maxUpstreamSockets: 128,
 	maxPerDestination: 32,
 	maxPendingUpgrades: 32,
@@ -77,6 +80,8 @@ export interface GatewayOptions {
 	limits?: Partial<Limits>;
 	/** `generic` keeps destinations and rule hints out of refusal messages (for a gateway shared by people who must not learn the operator's network). */
 	errorDetail?: 'full' | 'generic';
+	/** Replace the resolver or the dialler (tests: a name with a black-holed first address, a resolver that is slow). */
+	hooks?: { lookup?: typeof dns.promises.lookup; connect?: (options: net.NetConnectOpts) => net.Socket };
 	/** Called for every notable event (session opened, refusal, connect, close). Never receives payload bytes or the token. */
 	log?: (event: Record<string, unknown>) => void;
 }
@@ -92,7 +97,7 @@ export interface Gateway {
 	handleRequest(request: IncomingMessage, response: ServerResponse): boolean;
 	/** What the info endpoint answers (without the token). */
 	describe(): Record<string, unknown>;
-	stats(): { sessions: number; streams: number };
+	stats(): { sessions: number; streams: number; upstream: number };
 	close(): Promise<void>;
 }
 
@@ -132,25 +137,67 @@ function withTimeout<T>(promise: Promise<T>, ms: number, what: string): Promise<
 	return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
-/** At most `max` tasks run at once; the rest wait their turn (up to `maxWaiting`, beyond that they are refused). */
+/** A WebSocket subprotocol token (RFC 6455 / RFC 2616): a token with '/', '=', ':', ',' or a space cannot be offered, so the gateway would be unusable and nothing would say why. */
+const TOKEN_PATTERN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{22,}$/;
+
+/**
+ * At most `max` tasks run at once; the rest wait their turn (up to `maxWaiting`, beyond that they are refused). Waiters are served round
+ * robin across owners (sessions), so one owner with a long line of slow tasks cannot keep everyone else behind it.
+ */
 class Gate {
 	private running = 0;
-	private readonly waiting: Array<() => void> = [];
+	private waitingCount = 0;
+	private readonly queues = new Map<unknown, Array<() => void>>();
+	private readonly ring: unknown[] = [];
+	private cursor = 0;
 	constructor(private readonly max: number, private readonly maxWaiting: number) {}
-	async run<T>(task: () => Promise<T>): Promise<T> {
+
+	async run<T>(task: () => Promise<T>, deadline = Infinity, owner: unknown = null): Promise<T> {
 		if (this.running >= this.max) {
-			if (this.waiting.length >= this.maxWaiting) throw Object.assign(new Error('too many name lookups waiting'), { code: 'EAI_AGAIN' });
-			await new Promise<void>((resolve) => this.waiting.push(resolve));
+			if (this.waitingCount >= this.maxWaiting) throw Object.assign(new Error('too many name lookups waiting'), { code: 'EAI_AGAIN' });
+			await new Promise<void>((resolve) => {
+				let queue = this.queues.get(owner);
+				if (queue === undefined) {
+					queue = [];
+					this.queues.set(owner, queue);
+					this.ring.push(owner);
+				}
+				queue.push(resolve);
+				this.waitingCount++;
+			});
+			/* the caller gave up while this waited: the lookup would run for nobody, and the ones behind it are waiting */
+			if (Date.now() > deadline) {
+				this.handoff();
+				throw Object.assign(new Error('lookup abandoned before it started'), { code: 'ETIMEDOUT' });
+			}
 		} else {
 			this.running++;
 		}
 		try {
 			return await task();
 		} finally {
-			const next = this.waiting.shift();
-			if (next !== undefined) next();
-			else this.running--;
+			this.handoff();
 		}
+	}
+
+	/** The slot goes to the next waiter of the next owner in turn, or is freed. */
+	private handoff(): void {
+		if (this.ring.length === 0) {
+			this.running--;
+			return;
+		}
+		const index = this.cursor % this.ring.length;
+		const queue = this.queues.get(this.ring[index]) as Array<() => void>;
+		const next = queue.shift() as () => void;
+		this.waitingCount--;
+		if (queue.length === 0) {
+			this.queues.delete(this.ring[index]);
+			this.ring.splice(index, 1);
+			this.cursor = index;
+		} else {
+			this.cursor = index + 1;
+		}
+		next();
 	}
 }
 
@@ -238,21 +285,15 @@ class TcpStream implements Stream {
 			const slot = `${verdict.candidates[0].address.toLowerCase()}:${port}`;
 			if (!gateway.reserve(slot)) return this.fail(P.Reason.Limit, 'too many connections open through the gateway');
 			this.slot = slot;
-			let last: unknown;
-			for (const candidate of verdict.candidates.slice(0, 4)) {
-				if (this.isClosed()) return;
-				try {
-					this.socket = await this.dial(candidate, port);
-					break;
-				} catch (error) {
-					last = error;
-				}
+			try {
+				this.socket = await this.dialRace(verdict.candidates.slice(0, 4), port);
+			} catch (error) {
+				return this.fail(reasonOf(error), messageOf(error));
 			}
 			if (this.isClosed()) {
 				this.socket?.destroy();
 				return;
 			}
-			if (this.socket === null) return this.fail(reasonOf(last), messageOf(last));
 		} catch (error) {
 			return this.fail(reasonOf(error), messageOf(error));
 		}
@@ -272,6 +313,7 @@ class TcpStream implements Stream {
 		}
 		socket.on('data', (chunk: Buffer) => this.fromSocket(chunk));
 		socket.on('end', () => {
+			if (this.state !== 'open') return;
 			if (this.queue.length === 0) this.session.send(P.Type.End, this.id);
 			else this.endQueued = true;
 		});
@@ -296,15 +338,65 @@ class TcpStream implements Stream {
 		this.flushQueue();
 	}
 
-	private dial(candidate: Candidate, port: number): Promise<net.Socket> {
+	/**
+	 * Tries the candidates as Node's own connect does (RFC 8305): the first at once and each next one 250 ms after the one before if nothing
+	 * has connected yet; the first to connect wins and the rest are abandoned. A name with a broken IPv6 address in front does not cost 10 s.
+	 */
+	private dialRace(candidates: Candidate[], port: number): Promise<net.Socket> {
+		return new Promise<net.Socket>((resolve, reject) => {
+			const controllers: AbortController[] = [];
+			let started = 0;
+			let failed = 0;
+			let settled = false;
+			let last: unknown;
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			const abandon = () => { for (const controller of controllers) controller.abort(); };
+			const next = (): void => {
+				if (settled || started >= candidates.length) return;
+				const controller = new AbortController();
+				controllers.push(controller);
+				const candidate = candidates[started++];
+				this.dial(candidate, port, controller.signal).then((socket) => {
+					if (settled) return void socket.destroy();
+					settled = true;
+					clearTimeout(timer);
+					for (const other of controllers) if (other !== controller) other.abort();
+					resolve(socket);
+				}, (error: unknown) => {
+					last = error;
+					failed++;
+					if (settled) return;
+					if (started < candidates.length) {
+						clearTimeout(timer);
+						next();
+					} else if (failed === candidates.length) {
+						settled = true;
+						reject(last);
+					}
+				});
+				if (started < candidates.length) timer = setTimeout(next, 250);
+			};
+			this.abort.signal.addEventListener('abort', () => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				abandon();
+				reject(Object.assign(new Error('connect aborted'), { code: 'ECONNABORTED' }));
+			}, { once: true });
+			next();
+		});
+	}
+
+	private dial(candidate: Candidate, port: number, signal: AbortSignal): Promise<net.Socket> {
 		const timeoutMs = this.session.limits.connectTimeoutMs;
 		return new Promise<net.Socket>((resolve, reject) => {
-			const socket = net.connect({ host: candidate.address, port, family: candidate.family, noDelay: true, autoSelectFamily: false });
+			/* allowHalfOpen: when the peer ends its side the connection stays writable until the client ends its own (a TCP half-close, as on any socket) */
+			const socket = this.session.gateway.dialSocket({ host: candidate.address, port, family: candidate.family, noDelay: true, autoSelectFamily: false, allowHalfOpen: true });
 			const timer = setTimeout(() => fail(Object.assign(new Error(`connect ETIMEDOUT ${candidate.address}:${port}`), { code: 'ETIMEDOUT' })), timeoutMs);
 			const onAbort = () => fail(Object.assign(new Error('connect aborted'), { code: 'ECONNABORTED' }));
 			const done = () => {
 				clearTimeout(timer);
-				this.abort.signal.removeEventListener('abort', onAbort);
+				signal.removeEventListener('abort', onAbort);
 				socket.removeListener('error', fail);
 			};
 			const fail = (error: Error) => {
@@ -312,7 +404,7 @@ class TcpStream implements Stream {
 				socket.destroy();
 				reject(error);
 			};
-			this.abort.signal.addEventListener('abort', onAbort, { once: true });
+			signal.addEventListener('abort', onAbort, { once: true });
 			socket.once('error', fail);
 			socket.once('connect', () => {
 				done();
@@ -369,16 +461,23 @@ class TcpStream implements Stream {
 		if (this.state === 'closed') return;
 		const socket = this.socket;
 		this.state = 'closed';
-		this.release();
 		this.abort.abort();
 		this.session.forget(this.id);
-		if (socket === null || socket.destroyed) return;
+		/* The upstream socket lives on for a moment (what was written must reach it before the FIN), and it keeps its slot until it is gone:
+		   a peer that never closes its side is destroyed after a few seconds, and until then it counts against the limits. */
+		if (socket === null || socket.destroyed) {
+			this.release();
+			return;
+		}
 		socket.removeAllListeners('data');
 		socket.on('data', () => {});
 		socket.on('error', () => {});
-		const timer = setTimeout(() => socket.destroy(), 10_000);
+		const timer = setTimeout(() => socket.destroy(), 3_000);
 		timer.unref();
-		socket.once('close', () => clearTimeout(timer));
+		socket.once('close', () => {
+			clearTimeout(timer);
+			this.release();
+		});
 		socket.end();
 	}
 
@@ -474,7 +573,7 @@ class ResolveStream implements Stream {
 	async start(query: { rrtype: number; name: string }): Promise<void> {
 		const gateway = this.session.gateway;
 		try {
-			const result = await withTimeout(gateway.resolveRecords(query.rrtype, query.name), this.session.limits.resolveTimeoutMs, `resolve ${query.name}`);
+			const result = await withTimeout(gateway.resolveRecords(query.rrtype, query.name, this.session), this.session.limits.resolveTimeoutMs, `resolve ${query.name}`);
 			if (this.done) return;
 			this.session.send(P.Type.Resolved, this.id, JSON.stringify(result));
 		} catch (error) {
@@ -500,6 +599,8 @@ class Session {
 	readonly id = randomBytes(6).toString('hex');
 	private readonly streams = new Map<number, Stream>();
 	private resolves = 0;
+	/** Names this session has a lookup outstanding for, with how many callers wait on each: the quota counts names, not callers (a pool of twelve connections to one name is one lookup). */
+	private readonly lookupNames = new Map<string, number>();
 	private bucket: number;
 	private bucketAt = Date.now();
 	private readonly drainWaiters: Array<() => void> = [];
@@ -550,6 +651,20 @@ class Session {
 
 	forget(id: number): void {
 		this.streams.delete(id);
+	}
+
+	takeLookup(key: string): boolean {
+		const callers = this.lookupNames.get(key);
+		if (callers === undefined && this.lookupNames.size >= this.limits.maxLookupsPerSession) return false;
+		this.lookupNames.set(key, (callers ?? 0) + 1);
+		return true;
+	}
+
+	doneLookup(key: string): void {
+		const callers = this.lookupNames.get(key);
+		if (callers === undefined) return;
+		if (callers <= 1) this.lookupNames.delete(key);
+		else this.lookupNames.set(key, callers - 1);
 	}
 
 	/** The WebSocket's own send queue is longer than it should be: the container, or the link to it, is slower than the sockets. */
@@ -679,10 +794,14 @@ class GatewayImpl implements Gateway {
 	private readonly lookupsInFlight = new Map<string, Promise<Candidate[]>>();
 	private pendingUpgrades = 0;
 	private readonly errorDetail: 'full' | 'generic';
+	private readonly hooks: NonNullable<GatewayOptions['hooks']>;
 	private readonly wss: WebSocketServer;
 	private readonly logger: (event: Record<string, unknown>) => void;
 
 	constructor(options: GatewayOptions) {
+		if (options.token !== undefined && !TOKEN_PATTERN.test(options.token)) {
+			throw new Error('the gateway token must be at least 22 characters from A-Z a-z 0-9 and !#$%&\'*+-.^_`|~ (it travels as a WebSocket subprotocol; base64url is fine, plain base64 is not): `openssl rand -base64 32 | tr "+/" "-_" | tr -d "="` makes one');
+		}
 		this.token = options.token ?? newToken();
 		this.path = (options.path ?? '/__owc/gateway').replace(/\/+$/, '');
 		this.policy = new Policy(options.policy);
@@ -690,6 +809,7 @@ class GatewayImpl implements Gateway {
 		this.lookupGate = new Gate(this.limits.maxLookupsRunning, this.limits.maxLookupsWaiting);
 		this.access = options.access ?? {};
 		this.errorDetail = options.errorDetail ?? 'full';
+		this.hooks = options.hooks ?? {};
 		this.logger = options.log ?? (() => {});
 		this.wss = new WebSocketServer({ noServer: true, maxPayload: this.limits.maxFrame + 64, perMessageDeflate: false, handleProtocols: (protocols) => (protocols.has(P.SUBPROTOCOL) ? P.SUBPROTOCOL : false) });
 	}
@@ -706,14 +826,18 @@ class GatewayImpl implements Gateway {
 		return { enabled: true, version: 1, ws: this.path, subprotocol: P.SUBPROTOCOL, tokenSubprotocolPrefix: P.TOKEN_SUBPROTOCOL_PREFIX, window: this.limits.window, aliases: [...this.policy.aliases.keys()] };
 	}
 
-	stats(): { sessions: number; streams: number } {
+	stats(): { sessions: number; streams: number; upstream: number } {
 		let streams = 0;
 		for (const session of this.sessions) streams += session.streamCount();
-		return { sessions: this.sessions.size, streams };
+		return { sessions: this.sessions.size, streams, upstream: this.upstreamTotal };
 	}
 
 	dropSession(session: Session): void {
 		this.sessions.delete(session);
+	}
+
+	dialSocket(options: net.NetConnectOpts): net.Socket {
+		return (this.hooks.connect ?? net.connect)(options);
 	}
 
 	/** The text of a refusal as the container may see it. */
@@ -743,14 +867,14 @@ class GatewayImpl implements Gateway {
 	 * is remembered for 30 s (a failure for 5 s). The slot is held until the lookup really ends, so a lookup the caller gave up on still
 	 * counts against the limit instead of piling up behind libuv's four threads.
 	 */
-	private lookupNames(host: string, family: 0 | 4 | 6): Promise<Candidate[]> {
+	private lookupNames(host: string, family: 0 | 4 | 6, deadline: number, owner: Session): Promise<Candidate[]> {
 		const key = `${family}:${host.toLowerCase()}`;
 		const now = Date.now();
 		const hit = this.lookupCache.get(key);
 		if (hit !== undefined && now - hit.at < (hit.error !== undefined ? 5_000 : 30_000)) return hit.error !== undefined ? Promise.reject(hit.error) : Promise.resolve(hit.value as Candidate[]);
 		let pending = this.lookupsInFlight.get(key);
 		if (pending === undefined) {
-			pending = this.lookupGate.run(() => dns.promises.lookup(host, { all: true, verbatim: true, family })).then((found) => {
+			pending = this.lookupGate.run(() => (this.hooks.lookup ?? dns.promises.lookup)(host, { all: true, verbatim: true, family }), deadline, owner).then((found) => {
 				const value = found.map((entry) => ({ address: entry.address, family: (entry.family === 6 ? 6 : 4) as 4 | 6 }));
 				this.remember(key, { at: Date.now(), value });
 				return value;
@@ -775,11 +899,21 @@ class GatewayImpl implements Gateway {
 		if (literal !== 0) return [{ address: host.replace(/^\[|\]$/g, ''), family: literal === 6 ? 6 : 4 }];
 		const alias = this.policy.alias(host);
 		if (alias !== undefined) return [{ address: alias, family: net.isIP(alias) === 6 ? 6 : 4 }];
-		return withTimeout(this.lookupNames(host, family), session.limits.resolveTimeoutMs, `lookup ${host}`);
+		return this.lookupCounted(host, family, session);
+	}
+
+	/** A name lookup for `session`: it counts against the session's share until it really ends, not until the caller gives up. */
+	private lookupCounted(host: string, family: 0 | 4 | 6, session: Session): Promise<Candidate[]> {
+		const key = `${family}:${host.toLowerCase()}`;
+		if (!session.takeLookup(key)) return Promise.reject(Object.assign(new Error('too many name lookups outstanding in this session'), { code: 'EAI_AGAIN' }));
+		const lookup = this.lookupNames(host, family, Date.now() + session.limits.resolveTimeoutMs, session);
+		const settled = () => session.doneLookup(key);
+		lookup.then(settled, settled);
+		return withTimeout(lookup, session.limits.resolveTimeoutMs, `lookup ${host}`);
 	}
 
 	/** The answer to a RESOLVE: addresses (type 0, only those the policy would let a connect reach) or the records of one DNS type. */
-	async resolveRecords(rrtype: number, name: string): Promise<unknown> {
+	async resolveRecords(rrtype: number, name: string, session: Session): Promise<unknown> {
 		if (rrtype === 0) {
 			const literal = net.isIP(name);
 			const alias = this.policy.alias(name);
@@ -787,7 +921,7 @@ class GatewayImpl implements Gateway {
 				? [{ address: name, family: literal === 6 ? 6 : 4 }]
 				: alias !== undefined
 					? [{ address: alias, family: net.isIP(alias) === 6 ? 6 : 4 }]
-					: await this.lookupNames(name, 0);
+					: await this.lookupCounted(name, 0, session);
 			/* `loopback`: the name means 127.0.0.1 (lvh.me); it is said as a fact about the name and shows nothing of the operator's network */
 			const loopback = alias === undefined && found.some((candidate) => classifyAddress(candidate.address) === 'loopback');
 			return { addresses: found.filter((candidate) => this.policy.visible(name, candidate.address)), alias: alias !== undefined, loopback };

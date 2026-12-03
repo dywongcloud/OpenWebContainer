@@ -39,7 +39,7 @@ To use a hosted database, give its host name as usual (`db.example.com:5432`); n
 | --- | --- |
 | nothing | every public address (not the ports in `denyPorts`, default 25) |
 | `OWC_GATEWAY_ALLOW_HOST=5432,6379` | those ports on this machine, as `host.docker.internal` |
-| `OWC_GATEWAY_ALLOW=10.0.0.0/8:5432,db.corp.example:3306` | other private destinations: `host:port`, `*.suffix:port`, `1.2.3.4:port`, `10.0.0.0/8:port`, `[::1]:port`, port ranges `5400-5500` |
+| `OWC_GATEWAY_ALLOW=10.0.0.0/8:5432,db.corp.example:3306` | other private destinations (rules are separated by commas): `host:port`, `*.suffix:port`, `1.2.3.4:port`, `10.0.0.0/8:port`, `[::1]:port`; ports of one rule are a range `5400-5500` or a list with `+`: `host:22+2222`. A malformed rule (an empty prefix length, a bare number) stops the server at start-up |
 | `...:3306@10.0.0.0/8` | pins a name rule to the range it must resolve into (a DNS answer that points elsewhere is refused) |
 | `OWC_GATEWAY_DENY=rule` | refuses a destination whatever else says |
 
@@ -63,10 +63,10 @@ Checked against real servers on the machine (a real Postgres engine behind its w
 
 ## Security model
 
-- **Who can talk to the gateway.** Only a connection from this machine is served (a server that listens beyond loopback, such as `vite --host`, refuses other machines unless `OWC_GATEWAY_ALLOW_REMOTE=1`: the Host header is the client's to choose, so it cannot be what keeps them out). Its Host must be one it serves (a DNS-rebinding page is refused), a browser's Origin must be the page's own, and the WebSocket carries a bearer token that only a page of the same origin is given (`GET /__owc/gateway/info`, which also checks Host and Sec-Fetch-Site). A command-line client needs the token.
+- **Who can talk to the gateway.** Only a connection from this machine is served (a server that listens beyond loopback, such as `vite --host`, refuses other machines unless `OWC_GATEWAY_ALLOW_REMOTE=1`: the Host header is the client's to choose, so it cannot be what keeps them out). Its Host must be one it serves (a DNS-rebinding page is refused), a browser's Origin must be the page's own, and the WebSocket carries a bearer token that a browser page of another origin is refused (`GET /__owc/gateway/info` checks Host, Origin and Sec-Fetch-Site). A program on this machine that sends no Origin can read the token from `/info`: the other users of a shared machine are not a boundary the gateway defends. The token is new at every start, so after the dev server restarts reload the page (Vite does it on its own; the standalone CLI does not), or set `OWC_GATEWAY_TOKEN` (at least 22 characters of A-Z a-z 0-9 and `-._~+`; base64url is fine, plain base64 is refused at start-up).
 - **The code in the container is not trusted, but it is not kept out.** Every program in the container can use the gateway, and so can any page the container serves from the same origin (a preview). What it may reach is the policy above, nothing else. Turn the gateway on for projects you would run on your own machine.
 - **The gateway sees ciphertext** for TLS connections, because TLS ends in the container. For a protocol that is not TLS (Redis without TLS, Postgres with `sslmode=disable`), the gateway, and anyone who runs it, sees the bytes. Do not point a container at a gateway run by someone else with such a connection.
-- **Limits.** 16 sessions, 64 streams per session, 20 new connections per second (burst 40), 128 upstream sockets, 32 per destination, a window of 256 KiB per stream and direction, 5 s per name lookup, 10 s per connect, and the WebSocket's own send queue is watched so a slow container slows the sockets instead of filling memory. All in `Limits` (`createGateway({ limits })`).
+- **Limits.** 16 sessions, 64 streams per session, 20 new connections per second (burst 40), 128 upstream sockets, 32 per destination address (a socket that is closing counts until it is gone, at most 3 s), 8 name lookups outstanding per session (counted by name, served round robin across sessions), a window of 256 KiB per stream and direction, 5 s per name lookup, 10 s per connect (a dual-stack name tries its next address after 250 ms, as Node does), and the WebSocket's own send queue is watched so a slow container slows the sockets instead of filling memory. All in `Limits` (`createGateway({ limits })`).
 - **Name rules cover names; address rules cover addresses.** `OWC_GATEWAY_DENY=bad.example.com:*` refuses that name, not the address it points at: deny an address with a CIDR rule. A DNS answer is judged at every connect, and the per-destination cap counts the resolved address. Legacy spellings of an address (`2130706433`, `0x7f.1`, `127.1`) are refused as names. A lookup of `A` and `AAAA` records is filtered like a connect; other record types (`CNAME`, `MX`, `NS`, `SRV`, `TXT`, ...) are public DNS data and are returned as they are, so a name in a private zone of the operator's DNS shows its records to the container.
 - **Do not put it on the internet as it is.** On loopback the page gets a token because only your machine can ask. A gateway reachable by others hands that token to whoever loads the page: put authentication in front (a reverse proxy, an SSO gateway), and run it with `OWC_GATEWAY_SHARED=1` (or `--shared`) so that no rule can open a private address and refusals do not describe your network.
 
@@ -74,6 +74,7 @@ Checked against real servers on the machine (a real Postgres engine behind its w
 
 - **Servers in the container are not reachable from outside.** The inbound half (a host name or a bound port on the gateway host that reaches a server running in the tab, including WebSocket upgrades such as `/_next/hmr`) is designed, with its frames reserved in the protocol, and not built.
 - **`http`, `https`, `fetch`, `ws` and the global `WebSocket` to other hosts still go through the browser's `fetch`**, with its CORS and forbidden-header rules. REST databases that allow browser origins (DynamoDB, Firestore REST, PlanetScale and others probed) work as before; ones that do not, and WebSocket clients to external hosts (`ws`, Neon's pool), need a gateway fetch proxy or a socket route that are not built.
+- A single `write()` of more than 64 MiB fails `ENOBUFS` (host Node would buffer it); smaller writes wait for the wire.
 - **UDP never leaves the container.**
 - **TLS 1.2 is not implemented.** Servers that accept only TLS 1.2 (SQL Server through `tedious`, RDS PostgreSQL 12-15, Aurora MySQL v2, and some CDN-fronted hosts such as `registry.npmjs.org`) answer with `ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION`.
 - **TLS is slow**: about 1 MB/s measured, because record crypto crosses the capability boundary as base64 (the bulk of the cost). Queries and small results are fine; bulk loads are not.
@@ -91,7 +92,7 @@ Checked against real servers on the machine (a real Postgres engine behind its w
 | `connect ECONNREFUSED host.docker.internal:5432` | the gateway reached the machine and nothing listens on that port |
 | `ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION` | the server accepts only TLS 1.2 |
 | `UNABLE_TO_VERIFY_LEAF_SIGNATURE` | the server's certificate is not signed by a root the container trusts: pass the CA as `ca` |
-| `ECONNRESET ... the connection to the gateway was lost` | the gateway went away; the next connect opens a new session |
+| `ECONNRESET ... the connection to the gateway was lost` | the gateway went away; the next connect opens a new session, which needs the token the page has: after a restart of the server (new token) reload the page, or set `OWC_GATEWAY_TOKEN` |
 
 ## Checks
 

@@ -192,7 +192,7 @@ export interface Rule {
 function parsePorts(text: string): Array<[number, number]> | null {
 	if (text === '*' || text === '') return null;
 	const ranges: Array<[number, number]> = [];
-	for (const part of text.split(',')) {
+	for (const part of text.split(/[,+]/)) {
 		const match = /^(\d{1,5})(?:-(\d{1,5}))?$/.exec(part.trim());
 		if (match === null) throw new Error(`invalid port list "${text}"`);
 		const low = Number(match[1]);
@@ -258,8 +258,10 @@ export function parseRule(text: string): Rule {
 		host = { kind: 'any' };
 	} else if (slash >= 0) {
 		const address = hostText.slice(0, slash);
-		const length = Number(hostText.slice(slash + 1));
-		if (!Number.isInteger(length) || length < 0) throw new Error(`invalid prefix length in "${source}"`);
+		const prefix = hostText.slice(slash + 1);
+		/* "10.0.0.0/" must not read as /0, which is every address */
+		if (!/^\d{1,3}$/.test(prefix)) throw new Error(`invalid prefix length in "${source}"`);
+		const length = Number(prefix);
 		if (isIP(address) === 4) {
 			const base = parseIPv4(address);
 			if (base === null || length > 32) throw new Error(`invalid IPv4 CIDR "${source}"`);
@@ -281,6 +283,9 @@ export function parseRule(text: string): Rule {
 		host = { kind: 'cidr6', base, length: 128 };
 	} else if (hostText.startsWith('*.')) {
 		host = { kind: 'suffix', suffix: hostText.slice(1).toLowerCase() };
+	} else if (/^(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+))*$/i.test(hostText)) {
+		/* "10.0.0.5:22,2222" in an environment variable is cut at the comma: the second rule is the bare number 2222, which is not a host */
+		throw new Error(`"${hostText}" in rule "${source}" is a number, not a host name or an address (separate the ports of one rule with "+": host:22+2222)`);
 	} else if (/^[A-Za-z0-9._-]+$/.test(hostText)) {
 		host = { kind: 'name', name: hostText.toLowerCase().replace(/\.$/, '') };
 	} else {

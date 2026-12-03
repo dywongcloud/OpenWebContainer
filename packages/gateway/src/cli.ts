@@ -15,7 +15,7 @@ import { createGateway } from './server.js';
 const HELP = `owc-gateway [options]
 
   --port <n>              port to listen on (default 8787)
-  --host <address>        address to bind (default 127.0.0.1; anything else needs --allowed-host)
+  --host <address>        address to bind (default 127.0.0.1; anything else needs --allowed-host and --allow-remote)
   --static <dir>          also serve this directory (a built playground) with the isolation headers the container needs
   --allow <rule>          open a destination beyond public ones; repeatable (10.0.0.0/8:5432, db.internal:3306, *.corp.example:*)
   --deny <rule>           refuse a destination whatever else says; repeatable

@@ -21,8 +21,10 @@
  *   OpenSSL does (a key that does not match the certificate of its type throws
  *   ERR_OSSL_X509_KEY_VALUES_MISMATCH; an RSA key with only an EC certificate fails at the handshake).
  *   Encrypted keys cannot be decrypted: without a passphrase this is Node's ERR_OSSL_BAD_DECRYPT, with
- *   one a not-supported ERR_OSSL_UNSUPPORTED. pfx is not supported. There are no built-in roots
- *   (rootCertificates is []), so peers verify only against 'ca'; the system trust store is not used.
+ *   one a not-supported ERR_OSSL_UNSUPPORTED. pfx is not supported. Without a 'ca' a peer is verified against the
+ *   145 roots of Node 24.15 (rootCertificates; capabilities/ca-roots.generated.ts, fetched lazily through tls.roots and
+ *   parsed once per process; NODE_EXTRA_CA_CERTS adds a file); with one, only against it. The system trust store is not
+ *   used and revocation lists are not checked (a crl option is refused).
  * - Verification reproduces Node: the chain result is OpenSSL 3's (every check, last error wins),
  *   then checkServerIdentity(servername || host) on the client. rejectUnauthorized decides whether a
  *   failure destroys the socket. Servers verify client certificates with requestCert and 'ca'.

@@ -1210,10 +1210,11 @@ BF['net'] = function () {
        this heap; a delivery made over JSON carries it as base64 in the payload instead. */
     _onHub(name, payload, bytes) {
       if (this._connectEmitPending === true && name !== 'connect') {
-        /* 'connect' is still to be announced (it waits a turn when a reader is attached): what follows it waits one turn behind it,
-           in the order it came, so a server that writes and closes at once still gives 'connect' before its data and its end. */
-        var later = this;
-        setTimeout(function () { later._onHub(name, payload, bytes); }, 0);
+        /* 'connect' is still to be announced (it waits a turn when a reader is attached): what follows it waits in ONE queue, in the order
+           it came, and is delivered right after the announcement. (A timer per event is not safe: an event that arrives after the announcement
+           would overtake the ones still waiting on their timers, and a burst from a server that writes first would arrive reordered.) */
+        if (this._hubBacklog === undefined || this._hubBacklog === null) netHide(this, '_hubBacklog', []);
+        this._hubBacklog.push([name, payload, bytes]);
         return;
       }
       if (name === 'data') this._onChunk(bytes === undefined ? Buffer.from(payload, 'base64') : Buffer.from(bytes));
@@ -1294,10 +1295,13 @@ BF['net'] = function () {
         this._connectEmitPending = true;
         setTimeout(function () {
           announced._connectEmitPending = false;
+          var behind = announced._hubBacklog;
+          announced._hubBacklog = null;
           if (announced._dead) return;
           announced.emit('connect');
           announced.emit('ready');
           netResourceRetire(announced, 'ConnectWrap');
+          if (behind) for (var i = 0; i < behind.length && !announced._dead; i++) announced._onHub(behind[i][0], behind[i][1], behind[i][2]);
         }, 0);
         return;
       }

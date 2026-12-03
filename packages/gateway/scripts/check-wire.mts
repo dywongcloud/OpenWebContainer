@@ -176,8 +176,10 @@ const allowLocal: GatewayOptions = { policy: { allow: [`127.0.0.1:${tcpPort}`] }
 	// the server closes its side: the remote end sees EOF
 	onConnection = (socket) => { socket.end('bye'); };
 	client.send(P.Type.Connect, 6, P.encodeConnect('127.0.0.1', tcpPort));
+	await client.until(() => client.of(6, P.Type.End).length > 0);
+	client.send(P.Type.End, 6);
 	await client.until(() => client.of(6, P.Type.Close).length > 0);
-	check('close: a server that sends and closes gives DATA, END and CLOSE, in that order', (() => {
+	check('close: a server that sends and closes gives DATA, END and (once the client ends too) CLOSE, in that order', (() => {
 		const kinds = client.of(6).map((frame) => frame.type);
 		return kinds.join() === [P.Type.Connected, P.Type.Data, P.Type.End, P.Type.Close].join();
 	})(), client.of(6).map((frame) => frame.type.toString(16)).join());
@@ -349,8 +351,11 @@ const allowLocal: GatewayOptions = { policy: { allow: [`127.0.0.1:${tcpPort}`] }
 		if (received > credited) { client.send(P.Type.Credit, 2, P.encodeCredit(received - credited)); credited = received; }
 		await sleep(2);
 	}
+	/* the connection is half-open until the client ends its side too (as any TCP connection is): the client does, and then it closes */
+	client.send(P.Type.End, 2);
+	await client.until(() => client.of(2, P.Type.Close).length > 0, 5000);
 	const kinds = client.of(2).map((frame) => frame.type);
-	check('download tail: all 3 MiB arrive, then END, then CLOSE (nothing is cut off)', client.bytes(2) === total && kinds[kinds.length - 2] === P.Type.End && kinds[kinds.length - 1] === P.Type.Close, `${client.bytes(2)} of ${total} bytes; last frames ${kinds.slice(-3).map((kind) => kind.toString(16)).join(',')}`);
+	check('download tail: all 3 MiB arrive, then END, then (once the client ends too) CLOSE: nothing is cut off', client.bytes(2) === total && kinds[kinds.length - 2] === P.Type.End && kinds[kinds.length - 1] === P.Type.Close, `${client.bytes(2)} of ${total} bytes; last frames ${kinds.slice(-3).map((kind) => kind.toString(16)).join(',')}`);
 
 	// a client that writes and closes: what it wrote reaches the server
 	let uploaded = 0;
@@ -397,6 +402,95 @@ const allowLocal: GatewayOptions = { policy: { allow: [`127.0.0.1:${tcpPort}`] }
 	onConnection = (socket) => { socket.pipe(socket); };
 	client.close();
 	await running.close();
+}
+
+// ---- follow-ups from the second audit: sockets that linger, a dual-stack name, a line of slow lookups, half-close
+{
+	// a peer that never closes its own side: the gateway ends its socket and destroys it after a few seconds; until then it counts against the caps
+	const halfOpen = net.createServer({ allowHalfOpen: true }, (socket) => { socket.on('error', () => {}); socket.resume(); });
+	halfOpen.listen(0, '127.0.0.1');
+	await once(halfOpen, 'listening');
+	const halfOpenPort = (halfOpen.address() as net.AddressInfo).port;
+	const running = await start({ policy: { allow: ['127.0.0.1:*'] }, limits: { maxUpstreamSockets: 20, maxPerDestination: 20, connectsPerSecond: 1000, connectBurst: 1000 } });
+	const client = asClient(await Client.open(running));
+	let peak = 0;
+	let refused = 0;
+	for (let index = 1; index <= 50; index++) {
+		const stream = index * 2;
+		client.send(P.Type.Connect, stream, P.encodeConnect('127.0.0.1', halfOpenPort));
+		await client.until(() => client.of(stream).length > 0, 3000);
+		const first = client.of(stream)[0];
+		if (first?.type === P.Type.Connected) client.send(P.Type.Close, stream, P.encodeReason(P.Reason.Voluntary));
+		else if (first?.type === P.Type.Fail && P.decodeReason(first.payload).reason === P.Reason.Limit) refused++;
+		peak = Math.max(peak, running.gateway.stats().upstream);
+	}
+	check('graceful close: sockets still closing count against the cap (peak at most 20); beyond it connects are refused with Limit', peak <= 20 && refused > 0, `peak ${peak}, refused ${refused}`);
+	await sleep(3600);
+	check('graceful close: a peer that never closes its side is destroyed after a few seconds and the slots are free again', running.gateway.stats().upstream === 0, `${running.gateway.stats().upstream} still counted`);
+	client.close();
+	await running.close();
+	halfOpen.close();
+}
+{
+	// a name whose first address is dead (broken IPv6 is the usual case) and whose second works: the second is tried 250 ms later, not after 10 s
+	const running = await start({
+		policy: { allow: ['127.0.0.1:*', '127.0.0.2:*'] },
+		hooks: {
+			lookup: (async () => [{ address: '127.0.0.2', family: 4 }, { address: '127.0.0.1', family: 4 }]) as never,
+			connect: (options: net.NetConnectOpts) => ((options as net.TcpNetConnectOpts).host === '127.0.0.2' ? new net.Socket() : net.connect(options)),
+		},
+	});
+	const client = asClient(await Client.open(running));
+	const started = Date.now();
+	client.send(P.Type.Connect, 2, P.encodeConnect('dual.test', tcpPort));
+	await client.until(() => client.of(2).length > 0, 12000);
+	const elapsed = Date.now() - started;
+	const info = client.of(2, P.Type.Connected)[0];
+	check('dual-stack: a dead first address costs about 250 ms, and the live second one is the connection', info !== undefined && P.json<P.Connected>(info.payload).remoteAddress === '127.0.0.1' && elapsed < 2500, `${elapsed} ms, ${info === undefined ? JSON.stringify(P.decodeReason(client.of(2)[0]?.payload ?? new Uint8Array(1))) : 'connected'}`);
+	client.close();
+	await running.close();
+}
+{
+	// one session with a long line of slow names does not keep another session's lookup waiting behind it
+	const running = await start({
+		policy: { allow: ['127.0.0.1:*'] },
+		limits: { maxLookupsRunning: 2, maxLookupsPerSession: 4, resolveTimeoutMs: 6000 },
+		hooks: { lookup: (async (name: string) => { if (String(name).startsWith('slow-')) await sleep(2000); return [{ address: '127.0.0.1', family: 4 }]; }) as never },
+	});
+	const a = asClient(await Client.open(running));
+	const b = asClient(await Client.open(running));
+	for (let index = 1; index <= 12; index++) a.send(P.Type.Connect, index * 2, P.encodeConnect(`slow-${index}.test`, tcpPort));
+	await sleep(300);
+	const started = Date.now();
+	b.send(P.Type.Connect, 2, P.encodeConnect('fast.test', tcpPort));
+	const served = await b.until(() => b.of(2, P.Type.Connected).length > 0, 6000);
+	const waited = Date.now() - started;
+	await a.until(() => [2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24].every((stream) => a.of(stream).length > 0), 12000);
+	const refusedFast = [2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24].filter((stream) => a.of(stream)[0]?.type === P.Type.Fail && /outstanding/.test(P.decodeReason(a.of(stream)[0].payload).detail)).length;
+	check('lookup fairness: another session\'s lookup is served in about one slow lookup, not behind the whole line', served && waited < 3500, `${waited} ms`);
+	check('lookup fairness: a session past its share of outstanding lookups is refused at once (EAI_AGAIN) instead of queueing', refusedFast >= 6, `${refusedFast} of 12 refused`);
+	a.close();
+	b.close();
+	await running.close();
+}
+{
+	// half-close: the peer ends its side, the client still writes, and it arrives
+	let late = '';
+	const server = net.createServer({ allowHalfOpen: true }, (socket) => { socket.on('error', () => {}); socket.on('data', (data) => { late += data; }); socket.end('hello'); });
+	server.listen(0, '127.0.0.1');
+	await once(server, 'listening');
+	const port = (server.address() as net.AddressInfo).port;
+	const running = await start({ policy: { allow: ['127.0.0.1:*'] } });
+	const client = asClient(await Client.open(running));
+	client.send(P.Type.Connect, 2, P.encodeConnect('127.0.0.1', port));
+	await client.until(() => client.of(2, P.Type.End).length > 0, 3000);
+	client.send(P.Type.Data, 2, new TextEncoder().encode('late'));
+	client.send(P.Type.End, 2);
+	await client.until(() => client.of(2, P.Type.Close).length > 0, 3000);
+	check('half-close: after the peer ends its side the client can still write, and the peer reads it', late === 'late' && client.of(2, P.Type.End).length > 0, JSON.stringify(late));
+	client.close();
+	await running.close();
+	server.close();
 }
 
 // ---- session end releases every socket
