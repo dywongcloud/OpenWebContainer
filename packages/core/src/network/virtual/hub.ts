@@ -2,8 +2,10 @@
  * In-container virtual network: loopback TCP and UDP between the processes of one container,
  * plus host-originated connections (the HTTP preview path).
  *
- * Nothing leaves the browser. A connect or send to an address that is not local to the
- * container fails (ENETUNREACH) or is dropped, as UDP is. "Local" means the loopback range
+ * Nothing leaves the browser by itself. A connect or send to an address that is not local to the
+ * container fails (ENETUNREACH) or is dropped, as UDP is -- unless an uplink (a gateway host the
+ * embedder configured, see network/uplink) carries TCP connections out; UDP never leaves.
+ * "Local" means the loopback range
  * (127.0.0.0/8, ::1, localhost), the wildcard, and any address registered with registerHost.
  * Names resolve through that table first; the guest falls back to dns.lookup for any other name.
  *
@@ -11,6 +13,7 @@
  * inside its own host call.
  */
 /// <reference lib="es2021.weakref" />
+import type { Uplink, UplinkStream } from '../uplink/types';
 
 /** Receives events for one owner (a guest process, or the host itself). */
 export interface VirtualSink {
@@ -83,7 +86,36 @@ interface Connection {
      * attach it later, for as long as it keeps that event's payload.
      */
     claimable?: boolean;
+    /** Set for a connection the uplink carries: its far end is a socket the gateway holds, not a Connection of this hub. */
+    external?: ExternalLink;
 }
+
+/** The uplink side of a connection that left the container. */
+interface ExternalLink {
+    stream: UplinkStream;
+    host: string;
+    port: number;
+    /** The gateway reported the destination reached. */
+    connected: boolean;
+    /** The peer's end-of-stream was delivered to the guest. */
+    endDelivered: boolean;
+    /** A failure was already reported, so nothing else is. */
+    failed: boolean;
+    /** The guest asked to stop receiving: events wait here, in order, until it resumes (the gateway is not credited for bytes held). */
+    paused: boolean;
+    held: Array<{ name: string; payload?: unknown; bytes?: Uint8Array; endpoint?: Endpoint }>;
+    /** write() answered 'wait': the guest gets 'drain' when the uplink's queue is short again. */
+    waiting: boolean;
+}
+
+/** errno values (macOS numbering, like the rest of this hub) for the codes an uplink failure can carry. */
+const UPLINK_ERRNO: Record<string, number> = {
+    ECONNREFUSED: -61, ECONNRESET: -54, ETIMEDOUT: -60, ENETUNREACH: -51, EHOSTUNREACH: -65, EACCES: -13,
+    ENOTFOUND: -3008, ENOBUFS: -55, EADDRINUSE: -48, EPROTO: -100, ENOTSUP: -45, EINVAL: -22,
+};
+
+/** Bytes a guest may have written to an uplink connection that the gateway has not yet taken, before the connection is failed. */
+const UPLINK_QUEUE_LIMIT = 64 * 1024 * 1024;
 
 export interface ListenRequest {
     ownerPid: number;
@@ -106,6 +138,8 @@ export interface ConnectRequest {
     port: number;
     targetId: number;
     localPort?: number;
+    /** The name the guest resolved `address` from, when it came from DNS: an uplink dials the name, so its own resolver decides. */
+    hostname?: string;
 }
 
 export interface ConnectResult {
@@ -149,6 +183,9 @@ export class VirtualNetwork {
     private unixSockets = new Map<string, Listener>();
     private hosts = new Map<string, string>();
     private hostSink?: VirtualSink;
+    private uplink?: Uplink;
+    /** Names the gateway answers itself (host.docker.internal): dialled by name even though their address is a loopback one. */
+    private readonly gatewayNames = new Set<string>();
     private nextId = 1;
     private nextEphemeralPort = 49152;
     /** Releases a claimable connection once the 'connection' payload the host was given is collected. */
@@ -163,6 +200,26 @@ export class VirtualNetwork {
 
     registerHost(name: string, address: string): void {
         this.hosts.set(name.toLowerCase(), address);
+    }
+
+    /** Gives the container a way out: connects to addresses that are not local go through `uplink` instead of failing ENETUNREACH. */
+    setUplink(uplink: Uplink | undefined): void {
+        this.uplink = uplink;
+    }
+
+    getUplink(): Uplink | undefined {
+        return this.uplink;
+    }
+
+    /** `name` is one the gateway answers itself: a connect to it goes to the gateway whatever address it was given. */
+    markGatewayName(name: string): void {
+        this.gatewayNames.add(name.toLowerCase().replace(/\.$/, ''));
+    }
+
+    /** True for a name the container itself answers: the loopback names and the names of its own table. */
+    private isLocalName(name: string): boolean {
+        const key = name.toLowerCase().replace(/\.$/, '');
+        return LOOPBACK_NAMES.has(key) || this.hosts.has(key);
     }
 
     /** Virtual name table lookup; loopback names always resolve to 127.0.0.1 (or ::1). */
@@ -275,6 +332,15 @@ export class VirtualNetwork {
         const named = stripZone(request.address);
         const mapped = v4MappedOf(named);
         const destination = this.hubDestination(mapped ?? named);
+        /* A name the guest resolved through DNS arrives with its name, and is dialled by that name whatever address the guest got: the
+           gateway resolves it again with its own resolver and judges what it gets, so a name that means "this machine" to the gateway
+           (host.docker.internal) is not mistaken for the container's own loopback. Names the container answers itself stay local, and so
+           does a name that DNS says is the loopback (lvh.me, 127.0.0.1.nip.io): that is this container's loopback, as it always was. */
+        const byName = request.hostname !== undefined && request.hostname !== '' && !this.isLocalName(request.hostname)
+            && (!this.isLocal(destination) || this.gatewayNames.has(request.hostname.toLowerCase().replace(/\.$/, '')));
+        if (this.uplink !== undefined && this.uplink.available() && (byName || !this.isLocal(destination))) {
+            return this.connectExternal(request, destination, byName);
+        }
         if (!this.isLocal(destination)) {
             throw new VirtualNetworkError('ENETUNREACH', `connect ENETUNREACH ${destination}:${request.port}`);
         }
@@ -349,6 +415,112 @@ export class VirtualNetwork {
     }
 
     /**
+     * Opens a connection through the uplink: the gateway dials the destination and carries what the guest writes. It answers at once,
+     * like a loopback connect, and reports the rest as events because the gateway's answer takes a round trip: 'connect' (with the
+     * real addresses) when the destination is reached, 'failure' when it never was, 'reset' when it broke afterwards.
+     */
+    private connectExternal(request: ConnectRequest, destination: string, byName: boolean): ConnectResult {
+        const uplink = this.uplink as Uplink;
+        const host = byName ? (request.hostname as string) : displayAddress(destination);
+        const family = byName ? 0 : hubFamilyOf(destination) === 'IPv6' ? 6 : 4;
+        const localPort = request.localPort || this.allocatePort('tcp', 'IPv4', '');
+        const owner = request.ownerPid;
+        const targetId = request.targetId;
+        const id = this.nextId++;
+        const client: Connection = {
+            id,
+            local: { ownerPid: owner, address: '0.0.0.0', port: localPort, targetId, pending: [] },
+            closed: false,
+            writeEnded: false,
+            connectPending: true,
+        };
+        this.connections.set(id, client);
+        const link: Partial<ExternalLink> = { host, port: request.port, connected: false, endDelivered: false, failed: false, paused: false, held: [], waiting: false };
+        /* Everything the gateway tells the guest goes through here, so a guest that asked to pause hears it in order, later. */
+        const tell = (name: string, payload?: unknown, bytes?: Uint8Array, endpoint?: Endpoint): void => {
+            if (link.paused || (link.held as unknown[]).length > 0) {
+                (link.held as ExternalLink['held']).push({ name, payload, bytes, endpoint });
+                return;
+            }
+            this.schedule(owner, targetId, name, payload, endpoint, bytes !== undefined ? () => stream.consumed(bytes.length) : undefined, bytes);
+        };
+        const stream: UplinkStream = uplink.connect(host, request.port, family, {
+            onConnected: (info) => {
+                if (client.closed) return;
+                link.connected = true;
+                this.schedule(owner, targetId, 'connect', {
+                    connectionId: id,
+                    localAddress: info.localAddress,
+                    localPort: info.localPort,
+                    remoteAddress: info.remoteAddress,
+                    remotePort: info.remotePort,
+                }, undefined, () => {
+                    if (this.connections.get(id) === client) client.connectPending = false;
+                });
+            },
+            onData: (bytes) => {
+                if (client.closed) return;
+                /* The gateway may send more once these bytes are in the guest's hands, not before (see `tell`). */
+                tell('data', undefined, bytes);
+            },
+            onDrain: () => {
+                if (client.closed || !link.waiting) return;
+                link.waiting = false;
+                this.schedule(owner, targetId, 'drain', undefined);
+            },
+            onEnd: () => {
+                if (client.closed || link.endDelivered) return;
+                link.endDelivered = true;
+                tell('end');
+            },
+            onClose: (error) => {
+                if (client.closed) return;
+                client.closed = true;
+                if (error !== undefined) {
+                    if (link.connected) tell('reset', { code: error.code, errno: UPLINK_ERRNO[error.code] });
+                    else tell('failure', {
+                        code: error.code,
+                        errno: UPLINK_ERRNO[error.code],
+                        syscall: error.code === 'ENOTFOUND' ? 'getaddrinfo' : 'connect',
+                        address: host,
+                        port: request.port,
+                        detail: error.message,
+                    });
+                } else if (!link.endDelivered) {
+                    link.endDelivered = true;
+                    tell('end');
+                }
+                tell('close', undefined, undefined, client.local);
+                /* events held for a paused guest (the tail of a download, the end, the close) are delivered on resume, which needs the connection */
+                if (!link.paused && (link.held as unknown[]).length === 0) this.connections.delete(id);
+            },
+        });
+        link.stream = stream;
+        client.external = link as ExternalLink;
+        return {
+            id,
+            localAddress: '0.0.0.0',
+            localPort,
+            remoteAddress: displayAddress(destination),
+            remotePort: request.port,
+        };
+    }
+
+    /** Fails an uplink connection the guest can no longer keep (its writes outran the gateway by too much). */
+    private failExternal(connection: Connection, code: string, detail: string): void {
+        const link = connection.external;
+        if (link === undefined || connection.closed) return;
+        connection.closed = true;
+        this.connections.delete(connection.id);
+        link.stream.destroy();
+        const owner = connection.local.ownerPid;
+        const targetId = connection.local.targetId;
+        if (link.connected) this.schedule(owner, targetId, 'reset', { code, errno: UPLINK_ERRNO[code] });
+        else this.schedule(owner, targetId, 'failure', { code, errno: UPLINK_ERRNO[code], syscall: 'connect', address: link.host, port: link.port, detail });
+        this.schedule(owner, targetId, 'close', undefined, connection.local);
+    }
+
+    /**
      * Opens a connection to a unix domain socket. A path nothing is bound at is ENOENT -- the kernel's
      * own answer for a connect to a path that is not there, which is how Node reports it -- and the
      * connection carries no addresses at either of its ends, since a unix socket has none.
@@ -411,10 +583,51 @@ export class VirtualNetwork {
      * Writes bytes to the peer of a connection. The bytes are held, not copied: the caller must not
      * reuse the buffer. False once the connection is gone or this side ended it.
      */
-    write(connectionId: number, data: Uint8Array): boolean {
+    write(connectionId: number, data: Uint8Array): boolean | 'wait' {
         const connection = this.connections.get(connectionId);
+        if (connection?.external !== undefined) {
+            if (connection.closed || connection.writeEnded) return false;
+            connection.external.stream.write(data);
+            if (connection.external.stream.queued > UPLINK_QUEUE_LIMIT) {
+                this.failExternal(connection, 'ENOBUFS', `more than ${UPLINK_QUEUE_LIMIT >> 20} MiB written to ${connection.external.host}:${connection.external.port} that the gateway has not taken yet`);
+                return false;
+            }
+            /* Bytes are waiting for credit: the writer holds its write callback until 'drain', as a full kernel buffer would hold it, so a
+               callback (and 'finish' after end()) means the bytes are on their way, not that they were put in a queue that exit would drop. */
+            if (connection.external.stream.queued > 0) {
+                connection.external.waiting = true;
+                return 'wait';
+            }
+            return true;
+        }
         if (!connection || connection.closed || connection.writeEnded || !connection.remote) return false;
         this.emitToPeer(connection, 'data', undefined, data);
+        return true;
+    }
+
+    /**
+     * The guest's receive queue is full: stop delivering what the gateway sends until it resumes, and stop crediting the gateway
+     * for it, so the gateway's window is what bounds the memory. False for a connection the hub cannot hold back (a loopback one).
+     */
+    pause(connectionId: number): boolean {
+        const link = this.connections.get(connectionId)?.external;
+        if (link === undefined) return false;
+        link.paused = true;
+        return true;
+    }
+
+    resume(connectionId: number): boolean {
+        const connection = this.connections.get(connectionId);
+        const link = connection?.external;
+        if (connection === undefined || link === undefined) return false;
+        link.paused = false;
+        const owner = connection.local.ownerPid;
+        const targetId = connection.local.targetId;
+        for (const event of link.held.splice(0)) {
+            const bytes = event.bytes;
+            this.schedule(owner, targetId, event.name, event.payload, event.endpoint, bytes !== undefined ? () => link.stream.consumed(bytes.length) : undefined, bytes);
+        }
+        if (connection.closed) this.connections.delete(connection.id);
         return true;
     }
 
@@ -423,6 +636,10 @@ export class VirtualNetwork {
         const connection = this.connections.get(connectionId);
         if (!connection || connection.closed || connection.writeEnded) return;
         connection.writeEnded = true;
+        if (connection.external !== undefined) {
+            connection.external.stream.end();
+            return;
+        }
         this.emitToPeer(connection, 'end', undefined);
     }
 
@@ -444,6 +661,12 @@ export class VirtualNetwork {
         this.connections.delete(connection.id);
         if (connection.closed) return;
         connection.closed = true;
+        if (connection.external !== undefined) {
+            /* The gateway closes its socket (a reset when the guest still held unread data, as on a loopback connection). */
+            connection.external.stream.destroy(options?.unread === true);
+            this.schedule(connection.local.ownerPid, connection.local.targetId, 'close', undefined, connection.local);
+            return;
+        }
         const peer = connection.remote;
         if (peer && !peer.closed) {
             if (options?.unread) {
@@ -560,9 +783,13 @@ export class VirtualNetwork {
             return { protocol: entry.protocol, address, port: entry.port };
         });
         const connections = [...this.connections.values()]
-            .filter((connection) => connection.remote !== undefined && !connection.closed)
+            .filter((connection) => (connection.remote !== undefined || connection.external !== undefined) && !connection.closed)
             .sort((a, b) => a.id - b.id)
             .map((connection) => {
+                if (connection.external !== undefined) {
+                    addresses.add(displayAddress(connection.local.address));
+                    return { local: endpointText(connection.local), remote: `${connection.external.host}:${connection.external.port}` };
+                }
                 const peer = connection.remote as Connection;
                 /* A unix connection is named by its path at both ends: it has no addresses to print. */
                 if (connection.path !== undefined) return { local: connection.path, remote: connection.path };

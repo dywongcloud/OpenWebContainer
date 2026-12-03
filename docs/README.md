@@ -16,6 +16,7 @@ Every page here describes the code on `origin/main`, not the diverged local work
 | [troubleshooting.md](troubleshooting.md) | Problems actually encountered in this repository's history. |
 | [troubleshooting.md#npx-create-next-applatest](troubleshooting.md#npx-create-next-applatest) | `npx create-next-app@latest`: working invocations, the closed-stdin prompt boundary, and the mixed-bundle `settleIO` failure with its rebuild. |
 | [reference/compatibility-notes.md](reference/compatibility-notes.md) | The entire former chronological `Readme.md`, byte-for-byte below a one-line header note. |
+| [external-databases.md](external-databases.md) | Connecting to databases and other TCP servers through the gateway: turning it on, the destination policy, TLS, limits, what is not built. |
 | [reference/isolation-boundaries.md](reference/isolation-boundaries.md) | The four measured host-isolation boundaries: COOP/COEP, `coep`, direct-TCP databases, guest undici parity. |
 | [reference/commands.md](reference/commands.md) | Shell command reference and four per-family pages: [builtins](reference/commands-builtins.md), [builtins residual](reference/commands-builtins-residual.md), [text utilities](reference/commands-textutils.md), [system utilities](reference/commands-system.md). |
 | [npm-global.md](reference/npm-global.md) | Measured global `npm install -g` cases against host npm 11.12.1: VFS prefix, bin links on `PATH`, the `require()` boundary and the superseded archive refusal. |

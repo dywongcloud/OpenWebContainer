@@ -108,6 +108,8 @@ export const NET_CAPABILITIES: Record<string, CapabilityHandler> = {
         port: portArg(args.port),
         targetId: targetArg(args.targetId),
         localPort: args.localPort ? portArg(args.localPort) : undefined,
+        /* the name the guest got `address` from through DNS: an uplink dials the name, so the gateway's own resolver decides */
+        hostname: typeof args.host === 'string' && args.host.length > 0 && args.host.length <= 253 ? args.host : undefined,
     })),
 
     /* False when the connection is gone: a host that dropped its 'connection' payload let it be
@@ -122,6 +124,18 @@ export const NET_CAPABILITIES: Record<string, CapabilityHandler> = {
         const connectionId = numberArg(args.connectionId);
         if (!ownedBy(ctx.services.network.ownerOfConnection(connectionId), ctx.pid)) return false;
         return ctx.services.network.write(connectionId, payloadArg(args, bytes));
+    }),
+
+    /* Read backpressure from the guest: its receive queue is full (pause) or has drained (resume). True when the connection is
+       one the hub can hold back -- an uplink's; a loopback connection answers false and the guest stops asking. */
+    'net.pause': (args, ctx) => guard('pause', () => {
+        const connectionId = numberArg(args.connectionId);
+        return ownedBy(ctx.services.network.ownerOfConnection(connectionId), ctx.pid) && ctx.services.network.pause(connectionId);
+    }),
+
+    'net.resume': (args, ctx) => guard('resume', () => {
+        const connectionId = numberArg(args.connectionId);
+        return ownedBy(ctx.services.network.ownerOfConnection(connectionId), ctx.pid) && ctx.services.network.resume(connectionId);
     }),
 
     'net.end': (args, ctx) => guard('end', () => {

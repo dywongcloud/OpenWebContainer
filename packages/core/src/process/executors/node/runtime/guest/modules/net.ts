@@ -65,6 +65,10 @@ var DGRAM_MAX_BUFFER_SIZE = 8388608;
  */
 var NET_CHUNK = 65536;
 
+/** What a socket lets queue up unread before it asks the hub to stop delivering, and where it asks it to go on. */
+var NET_RX_HIGH = 1048576;
+var NET_RX_LOW = 262144;
+
 function netError(Ctor, code, message) {
   var err = new Ctor(message);
   err.code = code;
@@ -665,7 +669,8 @@ function netResolve(host, family, done, lookup) {
     return;
   }
   callOp('dns.lookup', { hostname: name, family: family || 0 }).then(function (found) {
-    if (found && typeof found.address === 'string') done(null, found.address);
+    /* the third argument tells the dialler the address came from DNS, so the name goes to the hub with it */
+    if (found && typeof found.address === 'string') done(null, found.address, true);
     else done(netNotFound(name));
   }, function () {
     done(netNotFound(name));
@@ -841,6 +846,11 @@ BF['net'] = function () {
       this._endRequested = false;
       this._pendingWrites = [];
       this._writeCbs = [];
+      /* Write callbacks the hub asked to hold until it says 'drain' (an uplink's buffer is full). */
+      this._heldCbs = [];
+      /* Whether this socket has told the hub to stop delivering: its own receive queue is past NET_RX_HIGH. */
+      this._rxPaused = false;
+      this._flowOff = false;
       this._readQueue = [];
       /* Bytes handed to the hub and not delivered yet: what socket.bufferSize counts (see _accountSent). */
       this._unsentBytes = 0;
@@ -991,6 +1001,9 @@ BF['net'] = function () {
         this._hadError = false;
         this._pendingWrites = [];
         this._writeCbs = [];
+        this._heldCbs = [];
+        this._rxPaused = false;
+        this._flowOff = false;
         this._readQueue = [];
         this._unsentBytes = 0;
         this._flowing = undefined;
@@ -1092,7 +1105,7 @@ BF['net'] = function () {
           netEmitLookup(self, addresses[i], netIsIP(addresses[i]) === 6 ? 6 : 4, asked);
         }
       };
-      var begin = function (failure, address) {
+      var begin = function (failure, address, viaDns) {
         if (failure) {
           announce(failure, null);
           self.destroy(failure);
@@ -1113,7 +1126,7 @@ BF['net'] = function () {
         }
         var dialled = listed || [address];
         announce(null, dialled);
-        self._doConnect(dialled, port, args.localPort);
+        self._doConnect(dialled, port, args.localPort, viaDns ? asked : undefined);
       };
       try {
         netResolve(args.host, args.family, begin, args.lookup);
@@ -1128,7 +1141,7 @@ BF['net'] = function () {
 
     /* Tries each address in turn. One address failing is that error; every address failing is the
        AggregateError Node reports for a name the host tried on both of its families. */
-    _doConnect(addresses, port, localPort) {
+    _doConnect(addresses, port, localPort, hostname) {
       var failures = [];
       for (var i = 0; i < addresses.length; i++) {
         var res;
@@ -1139,7 +1152,9 @@ BF['net'] = function () {
            ('connect ECONNREFUSED :::8080'), so only the address the hub is asked for changes. */
         var dialled = addresses[i] === '::' ? '::1' : addresses[i];
         try {
-          res = callCap('net.connect', { address: dialled, port: port, targetId: this._targetId, localPort: localPort || 0 });
+          res = callCap('net.connect', hostname === undefined
+            ? { address: dialled, port: port, targetId: this._targetId, localPort: localPort || 0 }
+            : { address: dialled, port: port, targetId: this._targetId, localPort: localPort || 0, host: hostname });
         } catch (cause) {
           failures.push(netSystemError(cause, 'connect', addresses[i], port));
           continue;
@@ -1194,12 +1209,29 @@ BF['net'] = function () {
     /* The third argument is the payload on the binary channel, an ArrayBuffer the host read out of
        this heap; a delivery made over JSON carries it as base64 in the payload instead. */
     _onHub(name, payload, bytes) {
+      if (this._connectEmitPending === true && name !== 'connect') {
+        /* 'connect' is still to be announced (it waits a turn when a reader is attached): what follows it waits one turn behind it,
+           in the order it came, so a server that writes and closes at once still gives 'connect' before its data and its end. */
+        var later = this;
+        setTimeout(function () { later._onHub(name, payload, bytes); }, 0);
+        return;
+      }
       if (name === 'data') this._onChunk(bytes === undefined ? Buffer.from(payload, 'base64') : Buffer.from(bytes));
-      else if (name === 'connect') this._onConnectEvent();
+      else if (name === 'connect') this._onConnectEvent(payload);
+      else if (name === 'failure') this._onConnectFailure(payload);
       else if (name === 'end') this._onRemoteEnd();
       else if (name === 'reset') this._onRemoteReset(payload);
       else if (name === 'gone') this._onRemoteGone();
       else if (name === 'close') this._onRemoteClose();
+      else if (name === 'drain') this._releaseHeldWrites(null);
+    }
+
+    /** Settles the writes the hub told this socket to wait on, with the failure that ended it or with none. */
+    _releaseHeldWrites(failure) {
+      var held = this._heldCbs;
+      if (held.length === 0) return;
+      this._heldCbs = [];
+      for (var i = 0; i < held.length; i++) held[i](failure);
     }
 
     /** The peer closed with unread data of its own: a reset, so this side gets ECONNRESET, never EOF. */
@@ -1208,14 +1240,36 @@ BF['net'] = function () {
       var code = payload && typeof payload.code === 'string' ? payload.code : 'ECONNRESET';
       /* Node names a reset the way the read that found it failed: 'read ECONNRESET', with no address. */
       var failure = netError(Error, code, 'read ' + code);
-      failure.errno = -54;
+      failure.errno = payload && typeof payload.errno === 'number' ? payload.errno : -54;
       failure.syscall = 'read';
       this._readQueue = [];
       this.destroy(failure);
     }
 
-    _onConnectEvent() {
+    /**
+     * A connect the gateway could not make, found after connect() had returned: the error a refused, unreachable or forbidden
+     * connect gives. The text is Node's ('connect ECONNREFUSED 10.0.0.5:5432', 'getaddrinfo ENOTFOUND name'); a reason the gateway
+     * gave for a refusal it decided itself is appended in parentheses.
+     */
+    _onConnectFailure(payload) {
       if (this._dead) return;
+      var code = payload && typeof payload.code === 'string' ? payload.code : 'ECONNRESET';
+      var syscall = payload && payload.syscall === 'getaddrinfo' ? 'getaddrinfo' : 'connect';
+      var failure = netSystemError({ code: code, errno: payload ? payload.errno : undefined }, syscall,
+        payload ? payload.address : undefined, payload ? payload.port : undefined);
+      if (payload && typeof payload.detail === 'string' && payload.detail !== '' && code !== 'ECONNREFUSED' && code !== 'ENOTFOUND' && code !== 'ETIMEDOUT') {
+        failure.message += ' (' + payload.detail + ')';
+      }
+      this.destroy(failure);
+    }
+
+    _onConnectEvent(payload) {
+      if (this._dead) return;
+      /* A connection the uplink carried names its real ends: the gateway's own address and the peer it reached. */
+      if (payload && typeof payload.remoteAddress === 'string' && payload.remoteAddress !== '') {
+        this._pendingPeer = { localAddress: payload.localAddress, localPort: payload.localPort,
+          remoteAddress: payload.remoteAddress, remotePort: payload.remotePort };
+      }
       /* The connection the hub made is named now, on the turn 'connect' is emitted -- not on the
          turn it was dialled, which is what a host's own socket does. */
       if (this._pendingPeer !== undefined) {
@@ -1237,7 +1291,9 @@ BF['net'] = function () {
          side's, so a socket nobody reads keeps the order the hub hands both announcements over in. */
       if (this._flowing === true || this.listenerCount('data') > 0) {
         var announced = this;
+        this._connectEmitPending = true;
         setTimeout(function () {
+          announced._connectEmitPending = false;
           if (announced._dead) return;
           announced.emit('connect');
           announced.emit('ready');
@@ -1302,6 +1358,31 @@ BF['net'] = function () {
       if (this._dead) return;
       if (duplexMode) this._pushQueued();
       else this._flushReadable();
+      this._flow();
+    }
+
+    /**
+     * Receive backpressure. What this socket has taken off the hub and not handed to its reader waits in _readQueue, which has
+     * no bound of its own: a peer that writes faster than the reader reads grows it without limit. Past NET_RX_HIGH the hub is
+     * told to stop delivering, and once it has fallen back to NET_RX_LOW to go on. Only a connection the hub can hold back (an
+     * uplink's) answers true; the first 'false' ends the asking for this socket, so a loopback connection costs one call at most.
+     */
+    _flow() {
+      if (this._flowOff || this._dead || this._hubId === undefined || this._hubClosed) return;
+      var queued = this._unreadBytes();
+      var want = this._rxPaused ? queued > NET_RX_LOW : queued >= NET_RX_HIGH;
+      if (want === this._rxPaused) return;
+      var answered;
+      try {
+        answered = callCap(want ? 'net.pause' : 'net.resume', { connectionId: this._hubId });
+      } catch (cause) {
+        answered = false;
+      }
+      if (answered !== true) {
+        this._flowOff = true;
+        return;
+      }
+      this._rxPaused = want;
     }
 
     _pushQueued() {
@@ -1451,13 +1532,14 @@ BF['net'] = function () {
         this._pendingWrites.push(chunk);
         return;
       }
-      if (chunk.length === 0) return;
+      if (chunk.length === 0) return false;
       var handed = 0;
+      var waiting = false;
       try {
         var at = 0;
         while (at < chunk.length) {
           var last = at + NET_CHUNK >= chunk.length;
-          callCapBytes('net.write', { connectionId: this._hubId }, last && at === 0 ? chunk : chunk.subarray(at, at + NET_CHUNK));
+          if (callCapBytes('net.write', { connectionId: this._hubId }, last && at === 0 ? chunk : chunk.subarray(at, at + NET_CHUNK)) === 'wait') waiting = true;
           at = Math.min(at + NET_CHUNK, chunk.length);
           handed = at;
         }
@@ -1465,6 +1547,8 @@ BF['net'] = function () {
         // The connection is already gone; the peer's close finishes this side.
       }
       if (handed > 0) this._accountSent(handed);
+      /* True when the hub asked the writer to wait for its 'drain': an uplink's buffer is above its high-water mark. */
+      return waiting;
     }
 
     _sendEnd() {
@@ -1732,7 +1816,12 @@ BF['net'] = function () {
         this.destroy(failure);
         return;
       }
-      this._sendChunk(chunk);
+      if (this._sendChunk(chunk)) {
+        /* The write is not done until the hub says so: the callback is held, so the stream's own buffer fills and write()
+           answers false to a producer that is faster than the wire, as a kernel socket's does. */
+        this._heldCbs.push(callback);
+        return;
+      }
       this._settleWrite(callback, chunk.length);
     };
 
@@ -1777,6 +1866,7 @@ BF['net'] = function () {
          one that was still pending. */
       setTimeout(function () {
         self._drainWriteCbs(self._writeCancelError());
+        self._releaseHeldWrites(self._writeCancelError());
         /* The socket's own 'close' lands a turn later still: Node's handle closes under the loop
            turn in which the peer reads the FIN, so both sides log the peer's 'end' before this
            side's 'close' (Node 24.15, plain net). */
@@ -1873,6 +1963,7 @@ BF['net'] = function () {
            it was already destroyed. */
         setTimeout(function () {
           self._drainWriteCbs(self._writeCancelError());
+        self._releaseHeldWrites(self._writeCancelError());
           self.emit('close', !!error);
         }, 0);
       });

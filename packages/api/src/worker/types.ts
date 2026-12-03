@@ -35,6 +35,7 @@ export interface WorkerInitOptions {
     coep?: 'require-corp' | 'credentialless' | 'none';
     guestBudgetMs?: number;
     asyncLowering?: boolean;
+    uplink?: { url: string; token: string; retryMs?: number };
 }
 
 export interface HttpRequestPayload {

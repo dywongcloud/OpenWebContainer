@@ -15,6 +15,8 @@ import { NetworkStats } from "./network/types";
 import { HostRequest } from "process/executors/node/modules/network-module";
 import { setProcessHost } from "./shell/commands/procinfo";
 import { CONTAINER_WORKDIR, NODE_BINARY } from "./process/executors/default-env";
+import { GatewayClient } from "./network/uplink/client";
+import type { Uplink, UplinkConfig } from "./network/uplink/types";
 
 
 interface ProcessEventData {
@@ -35,6 +37,11 @@ export interface ContainerOptions {
      * is what hangs a browser tab; the default is 30000.
      */
     guestBudgetMs?: number;
+    /**
+     * A gateway host that carries the container's TCP connections and name lookups out of the browser (see packages/gateway).
+     * Without one, a connect to anything outside the container fails ENETUNREACH, as it always did.
+     */
+    uplink?: UplinkConfig | Uplink;
 }
 
 export interface SpawnOptions {
@@ -59,6 +66,7 @@ export class OpenWebContainer {
     private outputCallbacks: ((output: string) => void)[] = [];
     readonly networkManager: NetworkManager;
     private services: RuntimeServices;
+    private uplink?: Uplink;
     private debugMode: boolean;
     constructor(options: ContainerOptions = {}) {
         this.debugMode = options.debug || false;
@@ -66,6 +74,10 @@ export class OpenWebContainer {
         this.processManager = new ProcessManager();
         this.processRegistry = new ProcessRegistry();
         const network = new VirtualNetwork({ sinkFor: (pid) => this.guestSink(pid) });
+        if (options.uplink !== undefined) {
+            this.uplink = 'connect' in options.uplink ? options.uplink : new GatewayClient(options.uplink);
+            network.setUplink(this.uplink);
+        }
         this.networkManager = new NetworkManager({
             network,
             getProcess: (pid: number) => this.processManager.getProcess(pid),
@@ -616,6 +628,7 @@ export class OpenWebContainer {
 
         // Dispose network manager
         this.networkManager.dispose();
+        this.uplink?.close();
 
         this.debugLog('Container disposed');
     }

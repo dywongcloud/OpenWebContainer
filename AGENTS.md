@@ -265,15 +265,23 @@
   `cd my-app && npm run dev` reaching `✓ Ready in 7.2s` with the preview link `:3000`, and the first `GET / 200` printed (3.0 min and
   2.8 min of Next's clock in two runs); and with the gateway changes above the stock page rendered in the preview tab (title `Create Next App`, 8 scripts, hydrated,
   0 failed resources, `layout.css` loaded; the request at 04:25:26 was answered at 05:06:12, `GET / 200 in 2.6min` by Next's clock;
-  Tailwind utilities not applied before the Tailwind bullet below, Fast Refresh's WebSocket to `/_next/hmr` fails). A test page's root-relative files and links
-  (`/root.css`, `/root.js`, `/about`, `/contact`) worked in real Chrome with the final worker; a root-relative LINK to a 70 s
-  page, history navigation and a remapped waiting page were checked in the vm harness only. Build in a browser: it FAILS at static generation with the stock config (see known-limitations: three runs, 5 and 1 workers, every page over
+  Tailwind utilities not applied before the Tailwind bullet below, Fast Refresh's WebSocket to `/_next/hmr` fails). Build in a browser: it FAILS at static generation with the stock config (see known-limitations: three runs, 5 and 1 workers, every page over
   Next's 60 s `staticPageGenerationTimeout`) and PASSES with `experimental.cpus: 1` + `staticPageGenerationTimeout: 1800` (route table, ~92 min,
   warm cache); `npm start` of it rendered the page in the preview in ~3 min (hydrated, 0 failed resources).
   Final tree (the bytes published with the bullet above), served on :5173, real Chrome, one typed line, host load average about 25 to 50 (the 15-minute average read 47 afterwards): `running servers: 1` 55 s after the line,
   Preview clicked at 55 s, title `Create Next App` at 141 s (85 s after the click); `layout.css` and two fonts 49 s into the page's life, `webpack.js` 58 s,
   `page.js` and `main-app.js` 73 s; at 229 s `window.next.router` was set, React's `_reactListening` marker was on `document` and the dev overlay was present;
   one failed resource, `/__nextjs_font/geist-latin.woff2` 403 at 229 s, NOT diagnosed (Next's `block-cross-site-dev.js` is where a dev resource gets a 403, but
-  a same-origin font GET sends no `Origin`; Vite answers that URL 200 text/html, so the 403 came from the container's server; overlay font only). The two runs
-  before it, on earlier revisions of the same change (load average above 100 and 80 to 100), took 36 s / 89 s and 56 s / 2 min 1 s. The earlier "hydrated" flags above came from a weak check
+  a same-origin font GET sends no `Origin`; Vite answers that URL 200 text/html, so the 403 came from the container's server; overlay font only). The earlier "hydrated" flags above came from a weak check
   (`window.next` or `__next_f` present), not from these markers. Do not claim more.
+
+- The container reaches the outside only through a gateway (`packages/gateway`, Node + `ws`; client `core/src/network/uplink`; docs/external-databases.md): off
+  unless `OWC_GATEWAY=1` in the playground's Vite. `localhost`/`127.x`/`::1` are ALWAYS the container's own loopback; the host machine is `host.docker.internal`
+  (a gateway alias that still needs an allow rule, `OWC_GATEWAY_ALLOW_HOST=5432`). The guest sends the NAME to the hub only when DNS (not /etc/hosts or the hub's table)
+  gave the address (`net.connect` arg `host`), and the gateway resolves and judges it. It carries `net`/`tls` only: `http`, `https`, `fetch`, `ws` and `WebSocket` to other
+  hosts still use browser `fetch` (CORS; `routesToGuest` -> `http.fetch`). Guards: `pnpm check:gateway` (packages/gateway), `pnpm check:uplink` (packages/core, includes TLS and
+  both backpressure directions). Real Chrome witnessed `npm install pg ioredis`, a Postgres query, a Redis set/get and a refused private address; mysql2, mongodb and postgres.js
+  were not run. `core/src/network/uplink/protocol.ts` is a copy generated from the gateway's (`pnpm build:uplink-protocol`).
+- Guest TLS is TLS 1.3 only and now trusts the 145 roots of Node 24.15 (`capabilities/ca-roots.generated.ts`, `pnpm build:ca-roots`, fetched lazily through `tls.roots`, parsed
+  once per process). A TLS-1.2-only server (registry.npmjs.org's edge, SQL Server, RDS PostgreSQL 12-15) fails `ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION`; bulk TLS is about 1 MB/s.
+- A `guest/modules/*.ts` snippet is a `String.raw` template: a backtick in a guest comment ends it and tsc reports errors far away.

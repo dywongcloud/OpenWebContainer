@@ -39,6 +39,8 @@ export interface WorkerInitOptions {
     guestBudgetMs?: number;
     /** false leaves async functions as written (see setAsyncLowerer); the default lowers the Next.js runtime's. */
     asyncLowering?: boolean;
+    /** The gateway the container reaches the network through (see packages/gateway); without one nothing leaves the container. */
+    uplink?: { url: string; token: string; retryMs?: number };
 }
 export interface HttpRequestPayload {
     id: string;

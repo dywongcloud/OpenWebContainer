@@ -72,7 +72,8 @@ Scratch exports under `/tmp` have twice filled the disk to zero bytes on this ma
 
 ## Still stuck?
 
-- [Known limitations](known-limitations.md) — a boundary may be the actual explanation (no raw TCP, no CORS parity, no cross-origin isolation).
+- [Known limitations](known-limitations.md) — a boundary may be the actual explanation (no raw TCP without a gateway, no CORS parity, no cross-origin isolation).
+- [External databases](external-databases.md) — connecting to databases through the gateway, and what its errors mean.
 - [Getting started](getting-started.md) — verify the playground actually serves the COOP/COEP headers.
 - [Development](development.md) — the real scripts and build order.
 - [Architecture diagrams](architecture.md#diagrams) - nine maintained system diagrams, each with a text alternative.

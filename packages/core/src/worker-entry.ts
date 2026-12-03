@@ -27,6 +27,7 @@ self.onmessage = async function (e: MessageEvent<WorkerMessage>) {
             // Initialize container when worker starts
             container = new OpenWebContainer({ debug: payload.debug,
                 guestBudgetMs: payload.guestBudgetMs,
+                uplink: payload.uplink,
                 onServerListen:(port)=>{
                     sendWorkerResponse({ type: 'onServerListen', id, payload:{port} });
                 },

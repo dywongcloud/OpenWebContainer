@@ -1,4 +1,5 @@
 import { CapabilityContext, CapabilityHandler } from './types';
+import type { Uplink } from '../../../../../network/uplink/types';
 
 /*
  * Host side of the guest's dns and dns/promises modules.
@@ -342,6 +343,33 @@ async function emptyAttempt(): Promise<Attempt> {
     return { values: [] };
 }
 
+/** DNS record type numbers the gateway's resolver is asked for (it answers with Node's own dns shapes). */
+const GATEWAY_RRTYPE: Record<string, number> = { A: 1, AAAA: 28, CNAME: 5, MX: 15, NS: 2, PTR: 12, SOA: 6, SRV: 33, TXT: 16, NAPTR: 35, CAA: 257 };
+
+/**
+ * The gateway's answer, when the container has a gateway that can be reached: the gateway resolves with its host's own resolver, so
+ * names DoH cannot know (a private zone, host.docker.internal) resolve, and every name the container dials is resolved by the one
+ * party that dials it. undefined means "ask DoH as before": no gateway, or it could not be reached. An answer from the gateway that
+ * is a DNS failure stands (ENOTFOUND is ENOTFOUND), it is not retried elsewhere.
+ */
+async function viaGateway<T>(ctx: CapabilityContext, ask: (uplink: Uplink) => Promise<T>, failure: (code: string) => Error): Promise<T | undefined> {
+    const uplink = ctx.services.network.getUplink();
+    if (uplink === undefined || !uplink.available()) return undefined;
+    try {
+        return await ask(uplink);
+    } catch (error) {
+        const code = (error as { code?: string } | null)?.code ?? 'ECONNRESET';
+        if (code === 'ENETUNREACH' || code === 'ECONNRESET' || code === 'ECONNABORTED') return undefined;
+        /* "too many queries" is the gateway saying wait, not that it is gone: it must not turn into a DoH answer that cannot know the name */
+        throw failure(code === 'ENOBUFS' ? 'EAI_AGAIN' : code);
+    }
+}
+
+/** `2130706433`, `0x7f.1`, `127.1`: spellings of an address that Node's resolver takes for a name and this container has always refused (ENOTFOUND); the gateway is not asked. */
+function isNumericName(name: string): boolean {
+    return /^(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+))*\.?$/i.test(name);
+}
+
 /** getaddrinfo-style resolution: IPv4 answers come before IPv6 ones. */
 async function lookupAddresses(hostname: string, family: number, ctx: CapabilityContext): Promise<Address[]> {
     const literal = ipFamily(hostname);
@@ -354,6 +382,19 @@ async function lookupAddresses(hostname: string, family: number, ctx: Capability
         ];
         if (found.length === 0) throw dnsError('ENOTFOUND', 'getaddrinfo', hostname, UV_EAI_NONAME);
         return found;
+    }
+    const gateway = isNumericName(hostname) ? undefined : await viaGateway(ctx, async (uplink) => {
+        const answer = await uplink.resolve(hostname, 0) as { addresses?: Array<{ address: string; family: number }>; alias?: boolean; loopback?: boolean };
+        const found = (answer.addresses ?? []).filter((entry) => family === 0 || entry.family === family).map((entry) => ({ address: entry.address, family: entry.family === 6 ? 6 : 4 }));
+        /* a name the gateway answers itself (host.docker.internal) is dialled through the gateway though its address is a loopback one */
+        if (answer.alias === true) ctx.services.network.markGatewayName(hostname);
+        /* a name DNS says is the loopback (lvh.me, 127.0.0.1.nip.io) is this container's own loopback, as it was before there was a gateway */
+        else if (answer.loopback === true && !found.some((entry) => entry.address === '127.0.0.1' || entry.address === '::1')) found.push(family === 6 ? { address: '::1', family: 6 } : { address: '127.0.0.1', family: 4 });
+        return found;
+    }, (code) => dnsError(code === 'ENODATA' ? 'ENOTFOUND' : code, 'getaddrinfo', hostname, code === 'ENOTFOUND' || code === 'ENODATA' ? UV_EAI_NONAME : undefined));
+    if (gateway !== undefined) {
+        if (gateway.length === 0) throw dnsError('ENOTFOUND', 'getaddrinfo', hostname, UV_EAI_NONAME);
+        return gateway;
     }
     const [v4, v6] = await Promise.all([
         family === 6 ? emptyAttempt() : attempt(hostname, 'A'),
@@ -398,6 +439,11 @@ async function resolveQuery(name: string, rrtype: string, reverse: boolean, ctx:
         }
         throw dnsError(local.literal ? 'ENOTFOUND' : 'ENODATA', syscallFor(rrtype), name);
     }
+    const gateway = await viaGateway(ctx, async (uplink) => {
+        const answer = await uplink.resolve(name, GATEWAY_RRTYPE[rrtype]) as { records?: unknown };
+        return answer.records;
+    }, (code) => dnsError(code, syscallFor(rrtype), name));
+    if (gateway !== undefined) return gateway;
     return parseRecords(rrtype, await queryRecords(name, rrtype, syscallFor(rrtype)));
 }
 

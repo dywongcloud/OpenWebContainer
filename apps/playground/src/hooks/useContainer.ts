@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ContainerManager } from '@open-web-container/api';
+import { ContainerManager, discoverGateway } from '@open-web-container/api';
 
 /*
  * One container for the page.
@@ -29,6 +29,8 @@ export function useContainer() {
             const budget = Number.isFinite(raw) && raw > 0 && raw <= 600000 ? Math.floor(raw) : undefined;
             pageContainer = new ContainerManager({
                 guestBudgetMs: budget,
+                /* a gateway on the page's own server (vite.config.ts) lets the container reach databases over TCP */
+                uplink: () => discoverGateway(),
                 onServerListen: (port) => {
                     console.log('Server listening on port', port);
                     setServers((listening) => Array.from(new Set([...listening, port])));

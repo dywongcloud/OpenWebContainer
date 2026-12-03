@@ -1,0 +1,43 @@
+{
+	"name": "@open-web-container/gateway",
+	"version": "0.1.0",
+	"description": "A gateway host for OpenWebContainer: gives the container real outbound TCP connections and name lookups (so database drivers connect) over one authenticated WebSocket. Reachable servers and HTTP proxying are not built.",
+	"type": "module",
+	"main": "./dist/index.js",
+	"types": "./dist/index.d.ts",
+	"bin": {
+		"owc-gateway": "./dist/cli.js"
+	},
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"import": "./dist/index.js"
+		},
+		"./vite": {
+			"types": "./dist/vite.d.ts",
+			"import": "./dist/vite.js"
+		}
+	},
+	"files": [
+		"dist"
+	],
+	"scripts": {
+		"build": "tsc -p tsconfig.json",
+		"prepack": "tsc -p tsconfig.json",
+		"typecheck": "tsc --noEmit -p tsconfig.json",
+		"check:gateway": "tsx scripts/check-gateway.mts && tsx scripts/check-wire.mts"
+	},
+	"engines": {
+		"node": ">=20"
+	},
+	"dependencies": {
+		"ws": "^8.23.1"
+	},
+	"devDependencies": {
+		"@types/node": "^22.20.7",
+		"@types/ws": "^8.18.2",
+		"tsx": "^4.0.0",
+		"typescript": "^5.6.3"
+	},
+	"license": "MIT"
+}

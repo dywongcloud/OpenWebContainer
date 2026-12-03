@@ -125,6 +125,7 @@ await core.dispose();                // async dispose(): Promise<void>
 | `onServerListen?` | `(port: number) => void` | A guest server began listening |
 | `onServerClose?` | `(port: number) => void` | A guest server closed |
 | `guestBudgetMs?` | `number` | Uninterrupted guest-execution budget; default 30000, `0` disarms the runaway guard |
+| `uplink?` | `{ url, token, retryMs? }` or `() => Promise<...>` | The gateway the container reaches the network through (`discoverGateway()` finds the page's own server's); without one nothing leaves the container. See [External databases](external-databases.md) |
 
 `SpawnOptions` (`:40-47`): `cwd?`, `env?`, `pid?`, `beforeStart?`.
 

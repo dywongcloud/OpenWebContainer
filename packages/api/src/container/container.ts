@@ -51,13 +51,20 @@ export class ContainerManager {
         }
 
         try {
+            // The gateway is looked up first (it may be a function that asks the page's own server), so a failure to find one leaves
+            // the container working without it rather than not starting.
+            let uplink = this.options.uplink;
+            if (typeof uplink === 'function') {
+                try { uplink = await uplink(); } catch { uplink = undefined; }
+            }
             // Initialize worker with options
             await this.worker.initialize({
                 debug: this.options.debug,
                 memoryLimit: this.options.memoryLimit,
                 coep: this.options.coep,
                 guestBudgetMs: this.options.guestBudgetMs,
-                asyncLowering: this.options.asyncLowering
+                asyncLowering: this.options.asyncLowering,
+                uplink
             });
 
             // Set up worker message handlers

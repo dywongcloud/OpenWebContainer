@@ -35,7 +35,7 @@ OpenWebContainer runs a Node-like environment entirely inside a browser page. Th
 
 - `packages/core/src/network/virtual/hub.ts` exports `VirtualNetwork`, a loopback TCP/UDP network between processes of one container with a virtual name table and path-carried Unix domain sockets. `network/virtual/host-http.ts` is the host HTTP bridge.
 - `NetworkManager` (`packages/core/src/network/manager.ts`) registers servers and collects stats; `OpenWebContainer` exposes it as `readonly networkManager`.
-- `net`, `dgram`, `dns`, `http`, `https` and `http2` are served over this network inside the guest. There is **no outbound raw TCP/UDP**; external requests go through the page's `fetch` when the browser host is involved. Guest `fetch` is the container's own `undici` module over its own `http`/`https` client, not the browser's or host Node's undici.
+- `net`, `dgram`, `dns`, `http`, `https` and `http2` are served over this network inside the guest. There is **no outbound raw TCP/UDP** unless a gateway is configured (then TCP connections and name lookups leave through it, see [External databases](external-databases.md); UDP never does); external `http`, `https` and `fetch` requests go through the page's `fetch` when the browser host is involved. Guest `fetch` is the container's own `undici` module over its own `http`/`https` client, not the browser's or host Node's undici.
 
 ## Service-worker preview gateway
 
@@ -261,7 +261,7 @@ flowchart TB
   Preview["preview gateway - HTTP ingress only"]
   Browser["browser iframe and service worker"]
   NonLocal["connect or send to a non-local address - ENETUNREACH or dropped UDP"]
-  Databases["direct-TCP database drivers - unreachable"]
+  Databases["direct-TCP database drivers - reachable only through the optional gateway"]
   GuestNets --> Hub
   Hub --> Manager
   Manager --> HostHTTP

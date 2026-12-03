@@ -22,10 +22,10 @@
  *   ERR_OSSL_X509_KEY_VALUES_MISMATCH; an RSA key with only an EC certificate fails at the handshake).
  *   Encrypted keys cannot be decrypted: without a passphrase this is Node's ERR_OSSL_BAD_DECRYPT, with
  *   one a not-supported ERR_OSSL_UNSUPPORTED. pfx is not supported. There are no built-in roots
- *   (rootCertificates is []), so peers verify only against `ca`; the system trust store is not used.
+ *   (rootCertificates is []), so peers verify only against 'ca'; the system trust store is not used.
  * - Verification reproduces Node: the chain result is OpenSSL 3's (every check, last error wins),
  *   then checkServerIdentity(servername || host) on the client. rejectUnauthorized decides whether a
- *   failure destroys the socket. Servers verify client certificates with requestCert and `ca`.
+ *   failure destroys the socket. Servers verify client certificates with requestCert and 'ca'.
  * - Errors follow Node's routing: before the handshake completes a server reports through
  *   'tlsClientError' (once) and a client through 'error'; a peer that ends the stream first gives a
  *   tls.connect client 'end' then ECONNRESET. After it completes, a TLS failure (bad record, fatal
@@ -389,6 +389,64 @@ BF['tls'] = function () {
    * fails later, at the handshake, as in Node. CA items load their certificates up to the first one that does not
    * parse, which is skipped silently, as Node's PEM_read_bio_X509_AUX loop does.
    */
+  /* The roots Node ships: fetched from the host on first use (never put in guest source, which every process evaluates at start-up),
+     parsed once per process and shared by every connection that gives no 'ca'. */
+  var rootPemCache = null;
+  var rootListCache = null;
+  var defaultAnchorCache = null;
+  var defaultOverride = null;
+  function rootPemText() {
+    if (rootPemCache === null) {
+      var text;
+      try {
+        text = callCap('tls.roots', {});
+      } catch (failure) {
+        text = '';
+      }
+      rootPemCache = typeof text === 'string' ? text : '';
+    }
+    return rootPemCache;
+  }
+  function rootCertificates() {
+    if (rootListCache === null) rootListCache = Object.freeze(rootPemText().match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g) || []);
+    return rootListCache;
+  }
+  function defaultCertificatePems() {
+    return defaultOverride !== null ? defaultOverride : rootCertificates();
+  }
+  function defaultAnchors() {
+    if (defaultAnchorCache !== null) return defaultAnchorCache;
+    var parsed = [];
+    var pems = defaultCertificatePems();
+    /* NODE_EXTRA_CA_CERTS names a file of extra roots, as in Node (read once; an unreadable file is skipped, Node warns and goes on) */
+    var extraFile = typeof process !== 'undefined' && process.env ? process.env.NODE_EXTRA_CA_CERTS : undefined;
+    if (extraFile && defaultOverride === null) {
+      try {
+        var extra = requireBuiltin('fs').readFileSync(extraFile, 'utf8').match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g) || [];
+        pems = pems.concat(extra);
+      } catch (failure) {
+        /* skipped */
+      }
+    }
+    for (var i = 0; i < pems.length; i++) {
+      var ders;
+      try {
+        ders = ENGINE.loadPem(pems[i]).certs;
+      } catch (failure) {
+        ders = [];
+      }
+      for (var j = 0; j < ders.length; j++) {
+        try {
+          parsed.push(ENGINE.parseCertificate(ders[j]));
+        } catch (failure) {
+          /* a certificate the engine cannot read is not a usable anchor */
+        }
+      }
+    }
+    defaultAnchorCache = parsed;
+    return parsed;
+  }
+
   function ContextState(options) {
     var opts = options || {};
     if (opts.pfx !== undefined && opts.pfx !== null) throw tlsErr('ERR_TLS_PFX_UNSUPPORTED', 'pfx (PKCS#12) is not supported by this runtime');
@@ -411,6 +469,12 @@ BF['tls'] = function () {
     this.honorCipherOrder = !!opts.honorCipherOrder;
     this.allowPartialTrustChain = opts.allowPartialTrustChain === true;
     this.anchors = [];
+    /* Without a 'ca' the peer is judged against the roots Node ships (a 'ca' replaces them, as in Node). */
+    if (!opts.ca) this.anchors = defaultAnchors().slice();
+    /* Revocation is not implemented: a crl that is silently ignored would accept a revoked certificate, so it is refused. */
+    if (opts.crl !== undefined && opts.crl !== null && !(Array.isArray(opts.crl) && opts.crl.length === 0) && opts.crl !== '') {
+      throw tlsErr('ERR_FEATURE_UNAVAILABLE_ON_PLATFORM', 'The crl option is not supported: certificate revocation lists are not checked by this TLS engine', TypeError);
+    }
     var caItems = pemItems(opts.ca, 'ca');
     for (var a = 0; a < caItems.length; a++) {
       var caDers;
@@ -706,13 +770,14 @@ BF['tls'] = function () {
       if (!this._dead && this._tls && this._tls.inputDeferred) this._tlsFeed(new Uint8Array(0));
     }
 
+    /** Sends TLS output. True when the transport asked its writer to wait (the hub's 'wait', or the wrapped socket's full buffer). */
     _tlsSend(bytes) {
-      if (!bytes || bytes.length === 0) return;
+      if (!bytes || bytes.length === 0) return false;
       if (this._tlsWrapped) {
-        if (!this._tlsWrapped.destroyed) this._tlsWrapped.write(copyBuf(bytes));
-        return;
+        if (!this._tlsWrapped.destroyed) return this._tlsWrapped.write(copyBuf(bytes)) === false;
+        return false;
       }
-      this._sendChunk(bufOf(bytes));
+      return this._sendChunk(bufOf(bytes)) === true;
     }
 
     _tlsEndTransport() {
@@ -904,10 +969,32 @@ BF['tls'] = function () {
       }
       this.bytesWritten += chunk.length;
       this._armIdle();
+      var waiting;
       try {
-        this._tlsSend(this._tls.write(u8Of(chunk)));
+        waiting = this._tlsSend(this._tls.write(u8Of(chunk)));
       } catch (failure) {
         callback(failure);
+        return;
+      }
+      if (waiting) {
+        /* The write is not done until the transport has room: through an uplink the hub says 'drain', through a wrapped socket it does. */
+        if (this._tlsWrapped) {
+          var carrier = this._tlsWrapped;
+          var released = false;
+          var release = function (failure) {
+            if (released) return;
+            released = true;
+            carrier.removeListener('drain', onDrain);
+            carrier.removeListener('close', onClose);
+            callback(failure);
+          };
+          var onDrain = function () { release(); };
+          var onClose = function () { release(tlsWriteErr('')); };
+          carrier.once('drain', onDrain);
+          carrier.once('close', onClose);
+        } else {
+          this._heldCbs.push(callback);
+        }
         return;
       }
       callback();
@@ -1278,11 +1365,20 @@ BF['tls'] = function () {
     getCiphers: function () {
       return ['tls_aes_128_gcm_sha256', 'tls_aes_256_gcm_sha384', 'tls_chacha20_poly1305_sha256'];
     },
-    rootCertificates: Object.freeze([]),
-    getCACertificates: function () {
+    get rootCertificates() {
+      return rootCertificates();
+    },
+    getCACertificates: function (type) {
+      if (type === undefined || type === 'default') return defaultCertificatePems().slice();
+      if (type === 'bundled') return rootCertificates().slice();
       return [];
     },
-    setDefaultCACertificates: function () {},
+    setDefaultCACertificates: function (list) {
+      var items = [];
+      for (var i = 0; list && i < list.length; i++) items.push(typeof list[i] === 'string' ? list[i] : Buffer.from(list[i]).toString('latin1'));
+      defaultOverride = items;
+      defaultAnchorCache = null;
+    },
     convertALPNProtocols: function (protocols, out) {
       var list = alpnList(protocols);
       var parts = [];

@@ -7,6 +7,7 @@ import { NET_CAPABILITIES } from './net';
 import { HTTP_CAPABILITIES } from './http';
 import { CRYPTO_CAPABILITIES } from './crypto';
 import { TLS_CRYPTO_CAPABILITIES } from './tls-crypto';
+import { TLS_ROOTS_CAPABILITIES } from './tls-roots';
 import { QUIC_CRYPTO_CAPABILITIES } from './quic-crypto';
 import { INTL_CAPABILITIES } from './intl';
 import { SHARED_CAPABILITIES } from './shared';
@@ -24,6 +25,7 @@ export const CAPABILITIES: Record<string, CapabilityHandler> = {
     ...HTTP_CAPABILITIES,
     ...CRYPTO_CAPABILITIES,
     ...TLS_CRYPTO_CAPABILITIES,
+    ...TLS_ROOTS_CAPABILITIES,
     ...QUIC_CRYPTO_CAPABILITIES,
     ...INTL_CAPABILITIES,
     ...SHARED_CAPABILITIES,
