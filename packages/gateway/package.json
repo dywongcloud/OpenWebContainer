@@ -1,7 +1,7 @@
 {
 	"name": "@open-web-container/gateway",
 	"version": "0.1.0",
-	"description": "A gateway host for OpenWebContainer: gives the container real outbound TCP connections and name lookups (so database drivers connect) over one authenticated WebSocket. Reachable servers and HTTP proxying are not built.",
+	"description": "A gateway host for OpenWebContainer: real outbound TCP connections and name lookups, guest-asked inbound exposure and a policy-judged REST/fetch proxy over one authenticated WebSocket. Frames and checks: src/protocol.ts and scripts/check-inbound.mts, check-gateway-fetch.mts.",
 	"type": "module",
 	"main": "./dist/index.js",
 	"types": "./dist/index.d.ts",
@@ -25,7 +25,7 @@
 		"build": "tsc -p tsconfig.json",
 		"prepack": "tsc -p tsconfig.json",
 		"typecheck": "tsc --noEmit -p tsconfig.json",
-		"check:gateway": "tsx scripts/check-gateway.mts && tsx scripts/check-wire.mts"
+		"check:gateway": "tsx scripts/check-gateway.mts && tsx scripts/check-wire.mts && tsx scripts/check-inbound.mts && tsx scripts/check-gateway-fetch.mts && tsx scripts/check-gateway-fixes.mts && tsx scripts/check-gateway-fetch-bounds.mts"
 	},
 	"engines": {
 		"node": ">=20"

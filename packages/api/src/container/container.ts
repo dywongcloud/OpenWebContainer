@@ -1,6 +1,6 @@
 import { WorkerBridge } from '../worker/bridge';
 import { VirtualProcess } from '../process/process';
-import { ContainerOptions, ContainerStats } from './types';
+import { ContainerOptions, ContainerStats, Exposed, GatewayConfig, GatewayFetchConfig, UplinkDiscovery, UplinkOption } from './types';
 import { ProcessOptions } from '../process/types';
 import { ProcessEvent } from '../process/types';
 import { HostRequest, IframeBridge } from '../iframe/bridge';
@@ -13,6 +13,113 @@ import { HostRequest, IframeBridge } from '../iframe/bridge';
  * error; this is a little longer so that its answer, not this timer, is what the caller sees.
  */
 const HTTP_REQUEST_TIMEOUT_MS = 30 * 60 * 1000 + 30 * 1000;
+/** A bounded wait for a control-plane round trip; a gateway refresh must never hang the page. */
+const GATEWAY_REQUEST_TIMEOUT_MS = 30000;
+
+/** The token alphabet the gateway accepts as a WebSocket subprotocol; also rules out header injection. */
+const BEARER_TOKEN_PATTERN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{22,}$/;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null;
+}
+
+/** Total, explicit validation of the gateway message payload. No field is ever echoed into a log. */
+function parseGatewayConfig(value: unknown): GatewayConfig | null {
+    if (value === null || value === undefined || !isRecord(value)) return null;
+    const uplinkValue = value.uplink;
+    let uplink: { url: string; token: string; retryMs?: number; gatewayFetchUrl?: string } | null = null;
+    if (isRecord(uplinkValue) && typeof uplinkValue.url === 'string' && typeof uplinkValue.token === 'string'
+        && BEARER_TOKEN_PATTERN.test(uplinkValue.token)) {
+        uplink = { url: uplinkValue.url, token: uplinkValue.token };
+        if (typeof uplinkValue.retryMs === 'number' && Number.isFinite(uplinkValue.retryMs)
+            && Number.isInteger(uplinkValue.retryMs) && uplinkValue.retryMs > 0) uplink.retryMs = uplinkValue.retryMs;
+        if (typeof uplinkValue.gatewayFetchUrl === 'string') uplink.gatewayFetchUrl = uplinkValue.gatewayFetchUrl;
+        else if (typeof uplinkValue.fetchUrl === 'string') uplink.gatewayFetchUrl = uplinkValue.fetchUrl;
+    }
+    const fetchValue = value.gatewayFetch;
+    let gatewayFetch: GatewayFetchConfig | null = null;
+    if (isRecord(fetchValue) && typeof fetchValue.gatewayFetchUrl === 'string'
+        && typeof fetchValue.gatewayFetchToken === 'string' && BEARER_TOKEN_PATTERN.test(fetchValue.gatewayFetchToken)) {
+        gatewayFetch = { gatewayFetchUrl: fetchValue.gatewayFetchUrl, gatewayFetchToken: fetchValue.gatewayFetchToken };
+        if (typeof fetchValue.gatewayFetchMaxBytes === 'number' && Number.isFinite(fetchValue.gatewayFetchMaxBytes)
+            && Number.isInteger(fetchValue.gatewayFetchMaxBytes) && fetchValue.gatewayFetchMaxBytes > 0) {
+            gatewayFetch.gatewayFetchMaxBytes = fetchValue.gatewayFetchMaxBytes;
+        }
+        if (typeof fetchValue.gatewayFetchTimeoutMs === 'number' && Number.isFinite(fetchValue.gatewayFetchTimeoutMs)
+            && Number.isInteger(fetchValue.gatewayFetchTimeoutMs) && fetchValue.gatewayFetchTimeoutMs > 0) {
+            gatewayFetch.gatewayFetchTimeoutMs = fetchValue.gatewayFetchTimeoutMs;
+        }
+    }
+    return { uplink, gatewayFetch };
+}
+
+/** A byte-equal configuration is a no-op, so a periodic discovery poll cannot drop live streams. */
+function sameGatewayConfig(left: GatewayConfig | null, right: GatewayConfig | null): boolean {
+    if (left === null || right === null) return left === right;
+    return left.uplink?.url === right.uplink?.url
+        && left.uplink?.token === right.uplink?.token
+        && left.uplink?.retryMs === right.uplink?.retryMs
+        && left.uplink?.gatewayFetchUrl === right.uplink?.gatewayFetchUrl
+        && left.gatewayFetch?.gatewayFetchUrl === right.gatewayFetch?.gatewayFetchUrl
+        && left.gatewayFetch?.gatewayFetchToken === right.gatewayFetch?.gatewayFetchToken
+        && left.gatewayFetch?.gatewayFetchMaxBytes === right.gatewayFetch?.gatewayFetchMaxBytes
+        && left.gatewayFetch?.gatewayFetchTimeoutMs === right.gatewayFetch?.gatewayFetchTimeoutMs;
+}
+
+/** Total validation of one gateway-minted exposure answer. */
+function parseExposed(value: unknown): Exposed | null {
+    if (!isRecord(value)) return null;
+    if (!Number.isInteger(value.id) || (value.id as number) <= 0) return null;
+    if (value.kind !== 'tcp' && value.kind !== 'http') return null;
+    if (!Number.isInteger(value.targetPort) || (value.targetPort as number) < 1 || (value.targetPort as number) > 65535) return null;
+    if (typeof value.host !== 'string') return null;
+    if (value.port !== null && (!Number.isInteger(value.port) || (value.port as number) < 0 || (value.port as number) > 65535)) return null;
+    if (value.url !== null && typeof value.url !== 'string') return null;
+    return {
+        id: value.id as number,
+        kind: value.kind,
+        targetPort: value.targetPort as number,
+        host: value.host,
+        port: value.port as number | null,
+        url: value.url as string | null
+    };
+}
+
+/** A full snapshot, never a delta: every entry is validated and copied. */
+function parseExposures(value: unknown): Exposed[] {
+    if (!Array.isArray(value)) return [];
+    const out: Exposed[] = [];
+    for (const item of value) {
+        const parsed = parseExposed(item);
+        if (parsed !== null) out.push(parsed);
+    }
+    return out;
+}
+
+/** The goto URL is untrusted data: only a plain loopback http(s) URL may become an anchor. */
+export function safeExposureHref(value: string | null): string | null {
+    if (value === null || typeof value !== 'string' || value.length === 0 || value.length > 2048) return null;
+    let url: URL;
+    try {
+        url = new URL(value);
+    } catch {
+        return null;
+    }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    if (url.username !== '' || url.password !== '') return null;
+    const host = url.hostname;
+    const loopback = host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1'
+        || /^[a-z2-7]{16}\.localhost$/.test(host);
+    if (!loopback) return null;
+    return url.href;
+}
+
+/** Handlers installed explicitly by the page; no module-level or ambient state. */
+export interface ContainerHandlers {
+    onServerListen?: (port: number) => void;
+    onServerClose?: (port: number) => void;
+    onExposure?: (exposures: Exposed[]) => void;
+}
 
 export class ContainerManager {
     private worker: WorkerBridge;
@@ -24,6 +131,10 @@ export class ContainerManager {
     private _disposed: boolean = false;
     private onServerListen?: (port: number) => void;
     private onServerClose?: (port: number) => void;
+    private handlers: ContainerHandlers = {};
+    private exposures: Exposed[] = [];
+    /** The last applied capability, private and with no getter: the bearer token never leaves this field. */
+    private appliedGateway: GatewayConfig | null = null;
 
     constructor(options: ContainerOptions = {}) {
         this.options = {
@@ -36,9 +147,68 @@ export class ContainerManager {
 
         this.processes = new Map();
         this.worker = new WorkerBridge();
-        this.ready = this.initialize();
         this.onServerListen = options.onServerListen;
         this.onServerClose = options.onServerClose;
+        this.handlers = {
+            onServerListen: options.onServerListen,
+            onServerClose: options.onServerClose,
+            onExposure: options.onExposure
+        };
+        /* Register before the initialize await: an exposure snapshot emitted during start-up must
+           reach the page, not be dropped while the worker boot has no listener. */
+        this.worker.onMessage(this.handleWorkerMessage.bind(this));
+        this.ready = this.initialize();
+    }
+
+    /** Installs (or clears) the page's sinks explicitly; returns nothing and keeps no global state. */
+    setHandlers(handlers: ContainerHandlers): void {
+        this.handlers = {
+            onServerListen: handlers.onServerListen,
+            onServerClose: handlers.onServerClose,
+            onExposure: handlers.onExposure
+        };
+        this.onServerListen = handlers.onServerListen;
+        this.onServerClose = handlers.onServerClose;
+    }
+
+    /** A defensive copy of the last validated, gateway-minted snapshot. */
+    listExposures(): Exposed[] {
+        return this.exposures.map((exposure) => ({
+            id: exposure.id,
+            kind: exposure.kind,
+            targetPort: exposure.targetPort,
+            host: exposure.host,
+            port: exposure.port,
+            url: exposure.url
+        }));
+    }
+
+    /**
+     * Applies a fresh gateway configuration through a configureGateway worker message. A byte-equal
+     * value is a no-op, so a 5 s discovery poll cannot drop live streams; a changed token reaches
+     * Uplink.reconfigure and reconnects without a page reload. Every rejection is propagated.
+     */
+    async configureGateway(config: GatewayConfig | null): Promise<void> {
+        await this.ready;
+        if (this._disposed) throw new Error('Container has been disposed');
+        const parsed = config === null ? null : parseGatewayConfig(config);
+        if (sameGatewayConfig(this.appliedGateway, parsed)) return;
+        const response = await this.worker.sendMessage({ type: 'configureGateway', payload: parsed }, GATEWAY_REQUEST_TIMEOUT_MS);
+        if (response.type !== 'gatewayConfigured') throw new Error('Invalid worker response');
+        this.appliedGateway = parsed;
+    }
+
+    /** Typed expose(port, kind): only the port and kind are sent; the result is the gateway's own data. */
+    async expose(port: number, kind: Exposed['kind']): Promise<Exposed> {
+        await this.ready;
+        if (this._disposed) throw new Error('Container has been disposed');
+        if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid exposure port');
+        if (kind !== 'tcp' && kind !== 'http') throw new Error('Invalid exposure kind');
+        const response = await this.worker.sendMessage({ type: 'expose', payload: { port, kind } }, GATEWAY_REQUEST_TIMEOUT_MS);
+        if (response.type !== 'exposed') throw new Error('Invalid worker response');
+        const exposure = parseExposed(response.payload.exposure);
+        if (exposure === null) throw new Error('Invalid worker response');
+        return exposure;
     }
 
     waitForReady(): Promise<void> {
@@ -57,6 +227,20 @@ export class ContainerManager {
             if (typeof uplink === 'function') {
                 try { uplink = await uplink(); } catch { uplink = undefined; }
             }
+            const resolved: UplinkDiscovery | undefined = uplink ?? undefined;
+            const uplinkOption: UplinkOption | null = resolved === undefined ? null : {
+                url: resolved.url,
+                token: resolved.token,
+                ...(resolved.retryMs !== undefined ? { retryMs: resolved.retryMs } : {}),
+                ...('fetchUrl' in resolved && typeof resolved.fetchUrl === 'string'
+                    ? { gatewayFetchUrl: resolved.fetchUrl }
+                    : 'gatewayFetchUrl' in resolved && typeof resolved.gatewayFetchUrl === 'string'
+                        ? { gatewayFetchUrl: resolved.gatewayFetchUrl } : {})
+            };
+            const gatewayFetch = this.options.gatewayFetch === undefined && uplinkOption !== null
+                && uplinkOption.gatewayFetchUrl !== undefined && BEARER_TOKEN_PATTERN.test(uplinkOption.token)
+                ? { gatewayFetchUrl: uplinkOption.gatewayFetchUrl, gatewayFetchToken: uplinkOption.token }
+                : null;
             // Initialize worker with options
             await this.worker.initialize({
                 debug: this.options.debug,
@@ -64,11 +248,12 @@ export class ContainerManager {
                 coep: this.options.coep,
                 guestBudgetMs: this.options.guestBudgetMs,
                 asyncLowering: this.options.asyncLowering,
-                uplink
+                uplink: uplinkOption,
+                gatewayFetch: this.options.gatewayFetch ?? gatewayFetch
             });
-
-            // Set up worker message handlers
-            this.worker.onMessage(this.handleWorkerMessage.bind(this));
+            this.appliedGateway = uplinkOption === null && gatewayFetch === null
+                ? null
+                : { uplink: uplinkOption, gatewayFetch: this.options.gatewayFetch ?? gatewayFetch };
 
             this._isReady = true;
         } catch (error) {
@@ -122,10 +307,27 @@ export class ContainerManager {
                 if(this.options.onServerListen){
                     this.options.onServerListen(message.payload.port)
                 }
+                if (this.handlers.onServerListen !== undefined && this.handlers.onServerListen !== this.options.onServerListen) {
+                    this.handlers.onServerListen(message.payload.port);
+                }
                 break;
             case 'onServerClose':
                 if(this.options.onServerClose){
                     this.options.onServerClose(message.payload.port)
+                }
+                if (this.handlers.onServerClose !== undefined && this.handlers.onServerClose !== this.options.onServerClose) {
+                    this.handlers.onServerClose(message.payload.port);
+                }
+                break;
+            case 'onExposure':
+                /* A full snapshot replaces the cached list; a malformed entry is dropped, never a
+                   client-supplied URL is built here. */
+                this.exposures = parseExposures(message.payload?.exposures);
+                if (this.handlers.onExposure) {
+                    this.handlers.onExposure(this.listExposures());
+                }
+                if (this.options.onExposure !== undefined && this.options.onExposure !== this.handlers.onExposure) {
+                    this.options.onExposure(this.listExposures());
                 }
                 break;
         }
@@ -472,9 +674,18 @@ export class ContainerManager {
     }
 
     /**
-     * Get container options
+     * Get container options. `uplink`, `gatewayFetch`, `onServerListen`, `onServerClose` and
+     * `onExposure` are omitted: a literal uplink or fetch config carries the bearer token, and a
+     * public getter must never hand that token (or a page callback) back to arbitrary callers.
      */
     get containerOptions(): Readonly<ContainerOptions> {
-        return { ...this.options };
+        const { uplink: _uplink, gatewayFetch: _gatewayFetch, onServerListen: _onServerListen,
+            onServerClose: _onServerClose, onExposure: _onExposure, ...rest } = this.options;
+        void _uplink;
+        void _gatewayFetch;
+        void _onServerListen;
+        void _onServerClose;
+        void _onExposure;
+        return { ...rest };
     }
 }

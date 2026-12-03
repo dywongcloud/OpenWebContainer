@@ -125,7 +125,7 @@ await core.dispose();                // async dispose(): Promise<void>
 | `onServerListen?` | `(port: number) => void` | A guest server began listening |
 | `onServerClose?` | `(port: number) => void` | A guest server closed |
 | `guestBudgetMs?` | `number` | Uninterrupted guest-execution budget; default 30000, `0` disarms the runaway guard |
-| `uplink?` | `{ url, token, retryMs? }` or `() => Promise<...>` | The gateway the container reaches the network through (`discoverGateway()` finds the page's own server's); without one nothing leaves the container. See [External databases](external-databases.md) |
+| `uplink?` | `{ url, token, retryMs? }` or `() => Promise<UplinkOption \| undefined>` (`packages/api/src/container/types.ts:1-7,22`) | The gateway used for `net`/`tls` egress, guest-asked inbound exposure and the routed REST/fetch proxy (`discoverGateway()` finds the page's own server's). Without one those three routes are unavailable, but CORS-allowed page-side `fetch` still works (`docs/external-databases.md:3`). The G5 wiring extends the option with an optional `gatewayFetchUrl` and a `configureGateway` worker message (`packages/core/src/worker-entry.ts`, `packages/api/src/worker/bridge.ts`, implementation contract G5); exact signatures live in those files. See [External databases](external-databases.md) |
 
 `SpawnOptions` (`:40-47`): `cwd?`, `env?`, `pid?`, `beforeStart?`.
 
@@ -162,7 +162,7 @@ spawn(
 
 Other process methods: `getProcess(pid): Process | undefined`, `listProcesses(): Process[]`, `getProcessInfo(process): ProcessInfo`, `getChildProcesses(parentPid): Process[]`, `getProcessTree(pid): ProcessTree`, `getFullProcessTree(): ProcessTree[]`, `printProcessTree(tree, indent = ''): string`, `terminateProcessTree(pid): Promise<void>`, `registerProcessExecutor(type, executor): void`, `onOutput(callback): () => void`, `readonly networkManager: NetworkManager`.
 
-Network helpers: `handleHttpRequest(request: HostRequest, port: number): Promise<Response>`, `registerServer(pid, port, type, options?): string`, `unregisterServer(port, type): void`, `getNetworkStats(): NetworkStats`, `listServers(): VirtualServer[]`.
+Network helpers: `handleHttpRequest(request: HostRequest, port: number): Promise<Response>`, `registerServer(pid, port, type, options?): string`, `unregisterServer(port, type): void`, `getNetworkStats(): NetworkStats`, `listServers(): VirtualServer[]`. Internal to the network package, not re-exported from `@open-web-container/core`, the G3 wiring adds `registerHostTarget`, `openHostConnection` and `watchHostListeners` plus the `ListenerInfo`/`ListenerEvent`/`ListenerObserver` observer surface so an inbound connection can be attached to a guest listener and its listen/close/release events observed (`packages/core/src/network/virtual/host-http.ts`, `packages/core/src/network/virtual/hub.ts`, implementation contract G3). These are declared surfaces, not a claim that a check passed.
 
 ### Process events (core)
 
@@ -194,7 +194,7 @@ const container = new ContainerManager();          // constructor(options: Conta
 await container.waitForReady();                     // waitForReady(): Promise<void>
 ```
 
-`api.ContainerOptions` (`packages/api/src/container/types.ts`): `debug?`, `maxProcesses?`, `memoryLimit?`, `coep?: 'require-corp' | 'credentialless' | 'none'`, `asyncLowering?: boolean` (`false` leaves every async function as written, so a Next.js server loses its request state at the first `await`), `onServerListen?`, `onServerClose?`. Defaults (`container.ts:19-26`): `debug=false`, `maxProcesses=10`, `memoryLimit=512 * 1024 * 1024`, `coep='none'`. `WorkerBridge` fixes `coep` at first boot.
+`api.ContainerOptions` (`packages/api/src/container/types.ts`): `debug?`, `maxProcesses?`, `memoryLimit?`, `coep?: 'require-corp' | 'credentialless' | 'none'`, `asyncLowering?: boolean` (`false` leaves every async function as written, so a Next.js server loses its request state at the first `await`), `onServerListen?`, `onServerClose?`, and `uplink?: UplinkOption | (() => Promise<UplinkOption | undefined>)` (`types.ts:1-7,22`). Defaults (`container.ts:19-26`): `debug=false`, `maxProcesses=10`, `memoryLimit=512 * 1024 * 1024`, `coep='none'`. `WorkerBridge` fixes `coep` at first boot. The G5 wiring extends `UplinkOption` with an optional `gatewayFetchUrl` and adds a `configureGateway` worker message that calls `Uplink.reconfigure` on gateway restart; `discoverGateway()` returns `{url, token, fetchUrl}` (`packages/api/src/gateway.ts`, `packages/api/src/worker/bridge.ts`, `packages/core/src/worker-entry.ts`, `packages/core/src/network/uplink/types.ts`, implementation contract G2/G5). Exact TypeScript signatures are in those files after the main thread's writes; no browser witness for token refresh is claimed here.
 
 `ProcessOptions` (`packages/api/src/process/types.ts`): `cwd?`, `env?`.
 
@@ -222,6 +222,8 @@ spawn(
 ```
 
 Also: `getProcess(pid): VirtualProcess | undefined`, `listProcesses(): VirtualProcess[]`, `getStats(): Promise<ContainerStats>`, `handleHttpRequest(request, port): Promise<Response>`, `listActiveServers()`, `createPreview(options: { port: number; styles?: Partial<CSSStyleDeclaration> })`, `dispose(): Promise<void>`, and the getters `isReady`, `isDisposed`, `processCount`, `containerOptions`.
+
+The G5 wiring declares a typed `expose(port, kind)` path from `ContainerManager` through the worker back with the `Exposed` result, an `onExposure` event and a visible indicator listing active exposure URLs (`packages/api/src/container/container.ts`, `packages/api/src/worker/bridge.ts`, `packages/core/src/worker-entry.ts`, `apps/playground/src/App.tsx`, implementation contract G5). `Exposed`, `ExposeRequest`, `UplinkExposure` and `UplinkExposureHandlers` are the contract's names (`packages/gateway/src/protocol.ts:234-258`, `packages/core/src/network/uplink/types.ts`, implementation contract G2/G5). Every value is passed explicitly and no ambient state is used; the gateway mints the label, port and id (`protocol.ts:239-245`). Read those source files for the exact signatures after the writes land; this page does not claim a check or browser witness for them. The bearer token is passed in a HEADER from explicit config, never in a URL (implementation contract G4/G5).
 
 `VirtualProcess` (`packages/api/src/process/process.ts`): `readonly pid`, `command`, `args`; `write(input): Promise<void>`, `kill(): Promise<void>`, `getStats(): ProcessStats`; getters `isRunning`, `exitCode`, `startTime`, `endTime`, `uptime`. It extends `BrowserEventEmitter` and exposes `on`, `once`, `off` and `emit` — **there is no `addEventListener`** on this class.
 

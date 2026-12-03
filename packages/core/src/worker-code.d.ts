@@ -40,8 +40,35 @@ export interface WorkerInitOptions {
     /** false leaves async functions as written (see setAsyncLowerer); the default lowers the Next.js runtime's. */
     asyncLowering?: boolean;
     /** The gateway the container reaches the network through (see packages/gateway); without one nothing leaves the container. */
-    uplink?: { url: string; token: string; retryMs?: number };
+    uplink?: { url: string; token: string; retryMs?: number; gatewayFetchUrl?: string } | null;
+    /** Optional explicit gateway fetch proxy configuration; null leaves http.fetch on the browser path. */
+    gatewayFetch?: GatewayFetchConfig | null;
 }
+
+/** Structurally identical to the frozen wire `Exposed`: every value is gateway-minted. */
+export interface Exposed {
+    id: number;
+    kind: 'tcp' | 'http';
+    targetPort: number;
+    host: string;
+    port: number | null;
+    url: string | null;
+}
+
+/** The shape the http.fetch capability reads from RuntimeServices.gatewayFetch. */
+export interface GatewayFetchConfig {
+    gatewayFetchUrl: string;
+    gatewayFetchToken: string;
+    gatewayFetchMaxBytes?: number;
+    gatewayFetchTimeoutMs?: number;
+}
+
+/** One runtime gateway configuration: the WebSocket uplink and the optional fetch proxy, both explicit. */
+export interface GatewayConfig {
+    uplink: { url: string; token: string; retryMs?: number; gatewayFetchUrl?: string } | null;
+    gatewayFetch: GatewayFetchConfig | null;
+}
+
 export interface HttpRequestPayload {
     id: string;
     method: string;
@@ -127,6 +154,8 @@ export type WorkerRequestMessage =
     | { type: 'deleteDirectory'; payload: FileSystemPayload['deleteDirectory']; }
     | { type: 'httpRequest'; payload: { request: HttpRequestPayload; port: number } }
     | { type: 'listServers' }
+    | { type: 'configureGateway'; payload: GatewayConfig | null }
+    | { type: 'expose'; payload: { port: number; kind: Exposed['kind'] } }
     ;
 
 
@@ -165,6 +194,10 @@ export type WorkerResponseMessage =
     | { type: 'serverList'; payload: GetServersResponsePayload }
     | { type: 'onServerListen'; payload: ServerListenPayload }
     | { type: 'onServerClose'; payload: ServerClosePayload }
+    | { type: 'gatewayConfigured'; payload: { enabled: boolean } }
+    | { type: 'exposed'; payload: { exposure: Exposed } }
+    /** id-less broadcast: a full snapshot, never a delta, so stale gateway-minted URLs vanish on a restart. */
+    | { type: 'onExposure'; payload: { exposures: Exposed[] } }
 
 
 export type WorkerMessage = WorkerMessageBase & (WorkerRequestMessage | WorkerResponseMessage);

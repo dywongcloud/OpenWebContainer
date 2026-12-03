@@ -14,6 +14,9 @@
  */
 /// <reference lib="es2021.weakref" />
 import type { Uplink, UplinkStream } from '../uplink/types';
+import type { ListenerEvent, ListenerInfo, ListenerObserver } from './host-http';
+/** The same lifecycle types are part of the hub's surface as well as the host-http helper's. */
+export type { ListenerEvent, ListenerInfo, ListenerObserver } from './host-http';
 
 /** Receives events for one owner (a guest process, or the host itself). */
 export interface VirtualSink {
@@ -140,6 +143,11 @@ export interface ConnectRequest {
     localPort?: number;
     /** The name the guest resolved `address` from, when it came from DNS: an uplink dials the name, so its own resolver decides. */
     hostname?: string;
+    /**
+     * The real peer of a host-originated inbound connection. Informational only: it appears in the
+     * 'connection' event's remoteAddress/remotePort and never takes part in routing or binding.
+     */
+    remote?: { address: string; port: number };
 }
 
 export interface ConnectResult {
@@ -156,6 +164,72 @@ export class VirtualNetworkError extends Error {
         super(message);
         this.name = 'Error';
     }
+}
+
+/** One IPv6 group in hexadecimal text; a dotted IPv4 tail is recognised separately. */
+const V6_GROUP = /^[0-9a-f]{1,4}$/i;
+
+/** A dotted IPv4 literal in canonical spelling: a leading zero in an octet is not an address. */
+function isV4Literal(address: string): boolean {
+    if (!V4_DOTTED.test(address)) return false;
+    return address.split('.').every((part) => (part.length === 1 || part[0] !== '0') && Number(part) <= 255);
+}
+
+/**
+ * A plain IPv6 literal: exactly eight groups without '::', or fewer than eight with one '::' that
+ * stands for at least one zero group. An embedded dotted IPv4 tail counts as two groups and may only
+ * end the address. Zone ids and any other name are refused, so the reported peer is always an IP.
+ */
+function isV6Literal(address: string): boolean {
+    if (!address.includes(':') || address.includes('%')) return false;
+    const halves = address.split('::');
+    if (halves.length > 2) return false;
+    const head = halves[0] === '' ? [] : halves[0].split(':');
+    const tail = halves.length === 2 && halves[1] !== '' ? halves[1].split(':') : [];
+    const groups = head.concat(tail);
+    if (groups.length === 0) return halves.length === 2;
+    let count = 0;
+    for (let index = 0; index < groups.length; index++) {
+        const group = groups[index];
+        if (group.includes('.')) {
+            if (index !== groups.length - 1 || !isV4Literal(group)) return false;
+            count += 2;
+        } else {
+            if (!V6_GROUP.test(group)) return false;
+            count += 1;
+        }
+    }
+    return halves.length === 2 ? count < 8 : count === 8;
+}
+
+/** Validates the informational peer before any hub record is made; a bad peer is EINVAL. */
+function checkedRemote(remote: ConnectRequest['remote']): { address: string; port: number } | undefined {
+    if (remote === undefined) return undefined;
+    const candidate: unknown = remote;
+    if (typeof candidate !== 'object' || candidate === null) {
+        throw new VirtualNetworkError('EINVAL', 'invalid argument remote');
+    }
+    const address: unknown = (candidate as { address?: unknown }).address;
+    const port: unknown = (candidate as { port?: unknown }).port;
+    if (typeof address !== 'string' || !(isV4Literal(address) || isV6Literal(address))
+        || typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) {
+        throw new VirtualNetworkError('EINVAL', 'invalid argument remote');
+    }
+    return { address, port };
+}
+
+/** A plain copy of a binding for an observer, keeping the stored wildcard address as it is. */
+function listenerInfo(listener: Listener): ListenerInfo {
+    const info: ListenerInfo = {
+        id: listener.id,
+        ownerPid: listener.ownerPid,
+        protocol: listener.protocol,
+        family: listener.family,
+        address: listener.address,
+        port: listener.port,
+    };
+    if (listener.path !== undefined) info.path = listener.path;
+    return info;
 }
 
 /** One end of a connection, as `ifconfig` prints it. */
@@ -183,6 +257,8 @@ export class VirtualNetwork {
     private unixSockets = new Map<string, Listener>();
     private hosts = new Map<string, string>();
     private hostSink?: VirtualSink;
+    /** Explicit subscribers to the lifecycle of every TCP listener and UDP socket in this hub. */
+    private listenerObservers = new Set<ListenerObserver>();
     private uplink?: Uplink;
     /** Names the gateway answers itself (host.docker.internal): dialled by name even though their address is a loopback one. */
     private readonly gatewayNames = new Set<string>();
@@ -196,6 +272,40 @@ export class VirtualNetwork {
     /** Sink for host-originated owners (HOST_PID). */
     setHostSink(sink: VirtualSink): void {
         this.hostSink = sink;
+    }
+
+    /** Subscribes to listener lifecycle on this hub. Returns the unsubscribe function. */
+    watchListeners(observer: ListenerObserver): () => void {
+        const candidate: unknown = observer;
+        if (typeof candidate !== 'object' || candidate === null
+            || typeof (candidate as ListenerObserver).change !== 'function'
+            || typeof (candidate as ListenerObserver).fail !== 'function') {
+            throw new VirtualNetworkError('EINVAL', 'invalid argument listener observer');
+        }
+        this.listenerObservers.add(observer);
+        return () => {
+            this.listenerObservers.delete(observer);
+        };
+    }
+
+    /**
+     * Fires one event after the listener tables have been mutated. An observer whose `change` throws
+     * is unregistered and told through `fail`; a throwing `fail` is propagated on a microtask, so a
+     * failing observer can never turn a guest bind or close into a capability failure.
+     */
+    private notifyListeners(event: ListenerEvent): void {
+        for (const observer of [...this.listenerObservers]) {
+            try {
+                observer.change(event);
+            } catch (error) {
+                this.listenerObservers.delete(observer);
+                try {
+                    observer.fail(error);
+                } catch (failure) {
+                    queueMicrotask(() => { throw failure; });
+                }
+            }
+        }
     }
 
     registerHost(name: string, address: string): void {
@@ -268,7 +378,9 @@ export class VirtualNetwork {
         }
         const id = this.nextId++;
         const table = protocol === 'tcp' ? this.listeners : this.udpSockets;
-        table.set(id, { id, ownerPid: request.ownerPid, protocol, family, address, port, targetId: request.targetId });
+        const listener: Listener = { id, ownerPid: request.ownerPid, protocol, family, address, port, targetId: request.targetId };
+        table.set(id, listener);
+        this.notifyListeners({ kind: 'listen', info: listenerInfo(listener) });
         return { id, address: displayAddress(address), port };
     }
 
@@ -298,6 +410,7 @@ export class VirtualNetwork {
         };
         this.listeners.set(id, listener);
         this.unixSockets.set(path, listener);
+        this.notifyListeners({ kind: 'listen', info: listenerInfo(listener) });
         return { id, address: path, port: 0 };
     }
 
@@ -312,14 +425,18 @@ export class VirtualNetwork {
         for (const connection of [...this.connections.values()]) {
             if (connection.listenerId === id && connection.local.targetId === undefined) this.destroy(connection.id);
         }
+        if (listener !== undefined) this.notifyListeners({ kind: 'close', info: listenerInfo(listener) });
     }
 
     closeUdp(id: number): void {
+        const socket = this.udpSockets.get(id);
         this.udpSockets.delete(id);
+        if (socket !== undefined) this.notifyListeners({ kind: 'close', info: listenerInfo(socket) });
     }
 
     /** Opens a loopback TCP connection to a listener; both ends receive their events asynchronously. */
     connect(request: ConnectRequest): ConnectResult {
+        const remote = checkedRemote(request.remote);
         const path = unixPathOf(request.address);
         if (path !== undefined) return this.connectUnix(request, path);
         /* An IPv4-mapped IPv6 literal ('::ffff:127.0.0.1') is the loopback under its IPv6 spelling:
@@ -394,8 +511,8 @@ export class VirtualNetwork {
             connectionId: server.id,
             localAddress: displayAddress(acceptedAddress),
             localPort: listener.port,
-            remoteAddress: displayAddress(acceptedAddress),
-            remotePort: localPort,
+            remoteAddress: remote === undefined ? displayAddress(acceptedAddress) : remote.address,
+            remotePort: remote === undefined ? localPort : remote.port,
         });
         return {
             id: client.id,
@@ -755,17 +872,23 @@ export class VirtualNetwork {
 
     /** Tears down everything a process owns (call when it exits): listeners, UDP sockets and connections. */
     releaseOwner(pid: number): void {
+        const infos: ListenerInfo[] = [];
         for (const listener of [...this.listeners.values()]) {
             if (listener.ownerPid !== pid) continue;
             if (listener.path !== undefined) this.unixSockets.delete(listener.path);
             this.listeners.delete(listener.id);
+            infos.push(listenerInfo(listener));
         }
         for (const socket of [...this.udpSockets.values()]) {
-            if (socket.ownerPid === pid) this.udpSockets.delete(socket.id);
+            if (socket.ownerPid !== pid) continue;
+            this.udpSockets.delete(socket.id);
+            infos.push(listenerInfo(socket));
         }
         for (const connection of [...this.connections.values()]) {
             if (connection.local.ownerPid === pid) this.destroy(connection.id);
         }
+        /* One pid-scoped event even with no bindings left, so an observer can drop its own state. */
+        this.notifyListeners({ kind: 'release', ownerPid: pid, infos });
     }
 
     /** Resolves an endpoint's pid to its sink (or the host sink for HOST_PID). */

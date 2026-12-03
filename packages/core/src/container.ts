@@ -6,7 +6,10 @@ import { ShellProcessExecutor } from "./process/executors/shell";
 import { NpmProcessExecutor } from "./process/executors/npm/executor";
 import { NodeProcess } from "./process/executors/node/process";
 import { RuntimeServices } from "./process/executors/node/runtime/services";
+import type { GatewayFetchConfig } from "./process/executors/node/runtime/services";
 import { VirtualNetwork } from "./network/virtual/hub";
+import { registerHostTarget, openHostConnection, watchHostListeners } from "./network/virtual/host-http";
+import type { HostTarget, HostTargetHandlers } from "./network/virtual/host-http";
 import { IFileSystem } from "./filesystem";
 import { ZenFSCore } from "./filesystem/zenfs-core";
 import { NetworkManager } from "./network/manager";
@@ -16,7 +19,8 @@ import { HostRequest } from "process/executors/node/modules/network-module";
 import { setProcessHost } from "./shell/commands/procinfo";
 import { CONTAINER_WORKDIR, NODE_BINARY } from "./process/executors/default-env";
 import { GatewayClient } from "./network/uplink/client";
-import type { Uplink, UplinkConfig } from "./network/uplink/types";
+import type { Uplink, UplinkConfig, UplinkExposure, UplinkExposureHandlers, UplinkInbound, UplinkStream } from "./network/uplink/types";
+import type { Exposed } from "./network/uplink/protocol";
 
 
 interface ProcessEventData {
@@ -25,6 +29,165 @@ interface ProcessEventData {
     error?: Error;
     pid?: number;
     exitCode?: number;
+}
+
+/** A gateway WebSocket option; `gatewayFetchUrl` is the optional buffered POST fetch endpoint. */
+export interface ContainerUplinkConfig extends UplinkConfig {
+    gatewayFetchUrl?: string;
+}
+
+/** One explicit runtime gateway configuration. Every field is passed by value, never echoed from a URL. */
+export interface ContainerGatewayConfig {
+    uplink: ContainerUplinkConfig | null;
+    gatewayFetch: GatewayFetchConfig | null;
+}
+
+/** The token alphabet the gateway accepts as a WebSocket subprotocol; it also rules out header injection. */
+const BEARER_TOKEN_PATTERN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{22,}$/;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null;
+}
+
+/** A total validator: no token, credential, query or fragment can be smuggled into the endpoint. */
+function fetchEndpoint(value: unknown): string | null {
+    if (typeof value !== 'string' || value === '' || value.length > 2048) return null;
+    try {
+        const url = new URL(value);
+        if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+        if (url.username !== '' || url.password !== '' || url.search !== '' || url.hash !== '' || url.hostname === '') return null;
+        return url.href;
+    } catch {
+        return null;
+    }
+}
+
+function wsEndpoint(value: unknown): string | null {
+    if (typeof value !== 'string' || value === '' || value.length > 2048) return null;
+    try {
+        const url = new URL(value);
+        if (url.protocol !== 'ws:' && url.protocol !== 'wss:') return null;
+        if (url.username !== '' || url.password !== '' || url.hash !== '') return null;
+        return url.href;
+    } catch {
+        return null;
+    }
+}
+
+function positiveInteger(value: unknown): number | undefined {
+    return typeof value === 'number' && Number.isFinite(value) && Number.isInteger(value) && value > 0 ? value : undefined;
+}
+
+/** Total, explicit validation of the uplink half of a gateway configuration. */
+export function parseUplinkConfig(value: unknown): ContainerUplinkConfig | null {
+    if (!isRecord(value)) return null;
+    const url = wsEndpoint(value.url);
+    if (url === null || typeof value.token !== 'string' || !BEARER_TOKEN_PATTERN.test(value.token)) return null;
+    const config: ContainerUplinkConfig = { url, token: value.token };
+    const retryMs = positiveInteger(value.retryMs);
+    if (retryMs !== undefined) config.retryMs = retryMs;
+    const fetchUrl = fetchEndpoint(value.gatewayFetchUrl);
+    if (fetchUrl !== null) config.gatewayFetchUrl = fetchUrl;
+    return config;
+}
+
+/** Total, explicit validation of the fetch half. Both URL and token come from config, never from guest env. */
+export function parseGatewayFetchConfig(value: unknown): GatewayFetchConfig | null {
+    if (!isRecord(value)) return null;
+    const url = fetchEndpoint(value.gatewayFetchUrl ?? value.fetchUrl);
+    const token = value.gatewayFetchToken ?? value.token;
+    if (url === null || typeof token !== 'string' || !BEARER_TOKEN_PATTERN.test(token)) return null;
+    const config: GatewayFetchConfig = { gatewayFetchUrl: url, gatewayFetchToken: token };
+    const maxBytes = positiveInteger(value.gatewayFetchMaxBytes ?? value.maxBytes);
+    if (maxBytes !== undefined) config.gatewayFetchMaxBytes = maxBytes;
+    const timeoutMs = positiveInteger(value.gatewayFetchTimeoutMs ?? value.timeoutMs);
+    if (timeoutMs !== undefined) config.gatewayFetchTimeoutMs = timeoutMs;
+    return config;
+}
+
+/**
+ * Total validation of the whole message payload. A malformed value yields two null halves, which
+ * switches the gateway off instead of applying an unvalidated URL or token.
+ */
+export function parseGatewayConfig(value: unknown): ContainerGatewayConfig | null {
+    if (value === null || value === undefined || !isRecord(value)) return null;
+    return {
+        uplink: parseUplinkConfig(value.uplink),
+        gatewayFetch: parseGatewayFetchConfig(value.gatewayFetch)
+    };
+}
+
+/** The fetch capability is derived from the uplink's own explicit fields when no separate config was given. */
+function fetchFromUplink(uplink: ContainerUplinkConfig | null): GatewayFetchConfig | null {
+    if (uplink === null || uplink.gatewayFetchUrl === undefined) return null;
+    const url = fetchEndpoint(uplink.gatewayFetchUrl);
+    if (url === null || !BEARER_TOKEN_PATTERN.test(uplink.token)) return null;
+    return { gatewayFetchUrl: url, gatewayFetchToken: uplink.token };
+}
+
+/** A host relay for one accepted inbound connection; all of its state is per connection. */
+interface InboundRelay {
+    stream: UplinkStream | null;
+    connectionId: number | null;
+    target: HostTarget | null;
+    settled: boolean;
+    pending: Uint8Array[];
+    pendingEnd: boolean;
+    /** Total, idempotent termination of this one connection; never throws. */
+    finish(reset: boolean): void;
+}
+
+/** The gateway reports the real browser peer; only a validated IP literal is passed to the hub. */
+function peerOf(value: unknown): { address: string; port: number } | undefined {
+    if (!isRecord(value)) return undefined;
+    const address = value.address;
+    const port = value.port;
+    if (typeof address !== 'string' || address.length === 0 || address.length > 64 || address.includes('%')) return undefined;
+    if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) return undefined;
+    const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(address);
+    if (v4 !== null) {
+        if (!v4.slice(1).every((part) => (part.length === 1 || part[0] !== '0') && Number(part) <= 255)) return undefined;
+        return { address, port };
+    }
+    if (!address.includes(':') || !/^[0-9a-fA-F:.]+$/.test(address)) return undefined;
+    const halves = address.split('::');
+    if (halves.length > 2) return undefined;
+    const head = halves[0] === '' ? [] : halves[0].split(':');
+    const tail = halves.length === 2 && halves[1] !== '' ? halves[1].split(':') : [];
+    const groups = head.concat(tail);
+    if (groups.length === 0) return halves.length === 2 ? { address, port } : undefined;
+    let count = 0;
+    for (let index = 0; index < groups.length; index++) {
+        const group = groups[index];
+        if (group.includes('.')) {
+            if (index !== groups.length - 1) return undefined;
+            const dotted = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(group);
+            if (dotted === null || !dotted.slice(1).every((part) => (part.length === 1 || part[0] !== '0') && Number(part) <= 255)) return undefined;
+            count += 2;
+        } else {
+            if (!/^[0-9a-f]{1,4}$/i.test(group)) return undefined;
+            count += 1;
+        }
+    }
+    return (halves.length === 2 ? count < 8 : count === 8) ? { address, port } : undefined;
+}
+
+/** A copied, gateway-minted exposure answer. No client value is ever used to build it. */
+function copyExposed(value: Exposed): Exposed {
+    return {
+        id: value.id,
+        kind: value.kind,
+        targetPort: value.targetPort,
+        host: value.host,
+        port: value.port,
+        url: value.url,
+    };
+}
+
+interface ExposureEntry {
+    key: number;
+    info: Exposed | null;
+    handle: UplinkExposure | null;
 }
 
 export interface ContainerOptions {
@@ -41,7 +204,11 @@ export interface ContainerOptions {
      * A gateway host that carries the container's TCP connections and name lookups out of the browser (see packages/gateway).
      * Without one, a connect to anything outside the container fails ENETUNREACH, as it always did.
      */
-    uplink?: UplinkConfig | Uplink;
+    uplink?: ContainerUplinkConfig | Uplink | null;
+    /** Optional explicit gateway fetch proxy configuration for `http.fetch`; null leaves it on the browser path. */
+    gatewayFetch?: GatewayFetchConfig | null;
+    /** Full snapshot of gateway-minted exposures on every change, never a delta. */
+    onExposure?: (exposures: Exposed[]) => void;
 }
 
 export interface SpawnOptions {
@@ -66,18 +233,35 @@ export class OpenWebContainer {
     private outputCallbacks: ((output: string) => void)[] = [];
     readonly networkManager: NetworkManager;
     private services: RuntimeServices;
+    private readonly network: VirtualNetwork;
     private uplink?: Uplink;
     private debugMode: boolean;
+    /** Per-container exposure state, keyed by a local sequence: the gateway-minted id changes on reconnect. */
+    private readonly exposures = new Map<number, ExposureEntry>();
+    private readonly relays = new Set<InboundRelay>();
+    private readonly stopWatchingListeners: () => void;
+    private nextExposureKey = 1;
+    private disposed = false;
+    private readonly onExposure?: (exposures: Exposed[]) => void;
     constructor(options: ContainerOptions = {}) {
         this.debugMode = options.debug || false;
+        this.onExposure = options.onExposure;
         this.fileSystem = new ZenFSCore();
         this.processManager = new ProcessManager();
         this.processRegistry = new ProcessRegistry();
         const network = new VirtualNetwork({ sinkFor: (pid) => this.guestSink(pid) });
-        if (options.uplink !== undefined) {
-            this.uplink = 'connect' in options.uplink ? options.uplink : new GatewayClient(options.uplink);
+        this.network = network;
+        const uplinkValue = options.uplink ?? null;
+        const uplinkOption: ContainerUplinkConfig | null = uplinkValue !== null && !('connect' in uplinkValue)
+            ? parseUplinkConfig(uplinkValue)
+            : null;
+        if (uplinkValue !== null) {
+            this.uplink = 'connect' in uplinkValue ? uplinkValue : new GatewayClient(uplinkOption ?? uplinkValue);
             network.setUplink(this.uplink);
         }
+        const gatewayFetch = options.gatewayFetch === undefined
+            ? fetchFromUplink(uplinkOption)
+            : parseGatewayFetchConfig(options.gatewayFetch);
         this.networkManager = new NetworkManager({
             network,
             getProcess: (pid: number) => this.processManager.getProcess(pid),
@@ -103,7 +287,10 @@ export class OpenWebContainer {
             }),
             sinkFor: (pid) => this.guestSink(pid),
             reservePid: () => this.processManager.getNextPid(),
-            guestBudgetMs: options.guestBudgetMs
+            guestBudgetMs: options.guestBudgetMs,
+            /* Explicit, per-container value: the http.fetch capability reads it from its own context,
+               and configureGateway replaces it in place when the gateway token rotates. */
+            gatewayFetch: gatewayFetch ?? null
         };
 
         // Register default process executors
@@ -122,7 +309,288 @@ export class OpenWebContainer {
             new NpmProcessExecutor(this.fileSystem)
         );
         this.installProcessHost();
+        /* A listener that goes away must take its exposure with it. The observer is per container,
+           registered with the hub explicitly, and removed on dispose. */
+        this.stopWatchingListeners = watchHostListeners(network, {
+            change: (event) => {
+                try {
+                    if (event.kind === 'listen') return;
+                    /* `kind` is 'listen' | 'close' in one union member, so the discriminant alone
+                       cannot narrow it: narrow on the payload property instead. */
+                    const ports = 'infos' in event
+                        ? event.infos.map((info: { port: number }) => info.port)
+                        : [event.info.port];
+                    for (const port of ports) {
+                        for (const entry of [...this.exposures.values()]) {
+                            if (entry.info !== null && entry.info.targetPort === port && entry.handle !== null) {
+                                void entry.handle.unexpose().then(() => undefined, () => {
+                                    this.dropExposure(entry.key);
+                                });
+                            } else if (entry.info !== null && entry.info.targetPort === port) {
+                                this.dropExposure(entry.key);
+                            }
+                        }
+                    }
+                } catch {
+                    /* A lifecycle observer must never turn a guest bind or close into a failure. */
+                }
+            },
+            fail: () => {
+                this.debugLog('a listener observer failed');
+            }
+        });
         this.debugLog('Container initialized');
+    }
+
+    /** Replaces (never merges) the exposure snapshot delivered to the worker. */
+    private emitExposures(): void {
+        const snapshot: Exposed[] = [];
+        for (const entry of this.exposures.values()) {
+            if (entry.info !== null) snapshot.push(copyExposed(entry.info));
+        }
+        if (this.onExposure === undefined) return;
+        try {
+            this.onExposure(snapshot);
+        } catch {
+            this.debugLog('an exposure snapshot callback failed');
+        }
+    }
+
+    private dropExposure(key: number): void {
+        if (!this.exposures.delete(key)) return;
+        this.emitExposures();
+    }
+
+    /** Total, idempotent termination of one host relay. No exception leaves this method. */
+    private finishInbound(relay: InboundRelay, reset: boolean): void {
+        if (relay.settled) return;
+        relay.settled = true;
+        relay.pending = [];
+        relay.pendingEnd = false;
+        this.relays.delete(relay);
+        try {
+            if (relay.target !== null) relay.target.release();
+        } catch {
+            /* the target was already released by the host sink */
+        }
+        try {
+            if (relay.connectionId !== null) this.network.destroy(relay.connectionId, { unread: reset });
+        } catch {
+            /* the hub connection was already destroyed */
+        }
+        try {
+            if (relay.stream !== null) relay.stream.destroy(reset);
+        } catch {
+            /* the uplink stream was already closed */
+        }
+    }
+
+    /**
+     * Applies a new gateway configuration to this one container. `Uplink.reconfigure` closes the old
+     * socket and reconnects with the fresh token, so a gateway restart needs no page reload; the fetch
+     * proxy's bearer token is replaced on the same per-container RuntimeServices object at the same
+     * time. A null configuration switches both halves off.
+     */
+    configureGateway(config: ContainerGatewayConfig | null): void {
+        if (this.disposed) throw new Error('the container has been disposed');
+        const parsed = config === null ? null : parseGatewayConfig(config);
+        const uplinkConfig = parsed === null ? null : parsed.uplink;
+        const gatewayFetch = parsed === null ? null : (parsed.gatewayFetch ?? fetchFromUplink(uplinkConfig));
+        this.services.gatewayFetch = gatewayFetch;
+        if (uplinkConfig === null) {
+            if (this.uplink !== undefined) {
+                this.uplink.close();
+                this.uplink = undefined;
+                this.network.setUplink(undefined);
+            }
+            this.clearExposures();
+            return;
+        }
+        const wireConfig: UplinkConfig = { url: uplinkConfig.url, token: uplinkConfig.token };
+        if (uplinkConfig.retryMs !== undefined) wireConfig.retryMs = uplinkConfig.retryMs;
+        if (this.uplink !== undefined && typeof this.uplink.reconfigure === 'function') {
+            this.uplink.reconfigure(wireConfig);
+            return;
+        }
+        if (this.uplink !== undefined) this.uplink.close();
+        this.uplink = new GatewayClient(wireConfig);
+        this.network.setUplink(this.uplink);
+    }
+
+    private clearExposures(): void {
+        this.exposures.clear();
+        for (const relay of [...this.relays]) this.finishInbound(relay, true);
+        this.emitExposures();
+    }
+
+    /**
+     * Asks the gateway to expose one container port and answers with the gateway's own `Exposed`
+     * values. Only `kind` and `targetPort` are sent; bind, port and label are the gateway's to mint.
+     */
+    async expose(port: number, kind: 'tcp' | 'http'): Promise<Exposed> {
+        if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('invalid exposure port');
+        if (kind !== 'tcp' && kind !== 'http') throw new Error('invalid exposure kind');
+        if (this.disposed) throw new Error('the container has been disposed');
+        const uplink = this.uplink;
+        if (uplink === undefined || typeof uplink.expose !== 'function') {
+            throw new Error('the container has no gateway that can expose ports');
+        }
+        const key = this.nextExposureKey++;
+        const entry: ExposureEntry = { key, info: null, handle: null };
+        this.exposures.set(key, entry);
+        const handlers: UplinkExposureHandlers = {
+            onInbound: (inbound) => this.acceptInbound(inbound),
+            onExposed: (info) => {
+                if (this.exposures.get(key) !== entry) return;
+                entry.info = copyExposed(info);
+                this.emitExposures();
+            },
+            onClose: () => {
+                this.dropExposure(key);
+            }
+        };
+        try {
+            const handle = await uplink.expose({ kind, targetPort: port }, handlers);
+            if (this.exposures.get(key) !== entry) {
+                void handle.unexpose().then(() => undefined, () => undefined);
+                throw new Error('the exposure closed before it was established');
+            }
+            entry.handle = handle;
+            if (entry.info === null) {
+                entry.info = copyExposed(handle.info);
+                this.emitExposures();
+            }
+            return copyExposed(entry.info);
+        } catch (error) {
+            this.dropExposure(key);
+            throw error;
+        }
+    }
+
+    /** Defensive copy of the current gateway-minted exposure snapshot. */
+    listExposures(): Exposed[] {
+        const snapshot: Exposed[] = [];
+        for (const entry of this.exposures.values()) {
+            if (entry.info !== null) snapshot.push(copyExposed(entry.info));
+        }
+        return snapshot;
+    }
+
+    /**
+     * Accepts one gateway-opened connection by opening a HOST_PID loopback connection to the guest
+     * listener. The peer, port and id all come from the gateway's own exposure table; pre-accept DATA
+     * is buffered and replayed after ACCEPT, and credit is granted only for bytes written into the hub.
+     */
+    private acceptInbound(inbound: UplinkInbound): void {
+        const exposureId = inbound.open.exposure;
+        let targetPort: number | null = null;
+        for (const entry of this.exposures.values()) {
+            if (entry.info !== null && entry.info.id === exposureId) {
+                targetPort = entry.info.targetPort;
+                break;
+            }
+        }
+        if (targetPort === null || !Number.isInteger(targetPort) || targetPort < 1 || targetPort > 65535) {
+            inbound.reject();
+            return;
+        }
+        let relay!: InboundRelay;
+        const finish = (reset: boolean): void => {
+            this.finishInbound(relay, reset);
+        };
+        relay = {
+            stream: null,
+            connectionId: null,
+            target: null,
+            settled: false,
+            pending: [],
+            pendingEnd: false,
+            finish
+        };
+        this.relays.add(relay);
+        const hostHandlers: HostTargetHandlers = {
+            event: (name, payload) => {
+                if (relay.settled || relay.stream === null) return;
+                try {
+                    if (name === 'data') {
+                        if (payload instanceof Uint8Array) relay.stream.write(payload);
+                        return;
+                    }
+                    if (name === 'end' || name === 'gone') {
+                        relay.stream.end();
+                        return;
+                    }
+                    if (name === 'reset' || name === 'failure') {
+                        finish(true);
+                        return;
+                    }
+                    if (name === 'close') {
+                        finish(false);
+                        return;
+                    }
+                    /* 'connect', 'drain' and 'message' need no action: the hub connection is already
+                       open and the uplink stream manages its own credit. */
+                } catch {
+                    finish(true);
+                }
+            },
+            fail: () => {
+                try {
+                    finish(true);
+                } catch {
+                    /* a failed observer must not break the hub's delivery turn */
+                }
+            }
+        };
+        try {
+            relay.target = registerHostTarget(this.network, hostHandlers);
+            relay.connectionId = openHostConnection(this.network, targetPort, relay.target.id, peerOf(inbound.open.peer));
+        } catch {
+            finish(true);
+            inbound.reject();
+            return;
+        }
+        const onData = (bytes: Uint8Array): void => {
+            if (relay.settled) return;
+            if (relay.stream === null || relay.connectionId === null) {
+                relay.pending.push(bytes);
+                return;
+            }
+            try {
+                const written = this.network.write(relay.connectionId, bytes);
+                if (written === false) {
+                    finish(true);
+                    return;
+                }
+                relay.stream.consumed(bytes.length);
+            } catch {
+                finish(true);
+            }
+        };
+        const onEnd = (): void => {
+            if (relay.settled) return;
+            if (relay.stream === null || relay.connectionId === null) {
+                relay.pendingEnd = true;
+                return;
+            }
+            try {
+                this.network.end(relay.connectionId);
+            } catch {
+                finish(true);
+            }
+        };
+        relay.stream = inbound.accept({
+            onData,
+            onEnd,
+            onClose: (error) => { finish(error !== undefined); }
+        });
+        for (const bytes of relay.pending) {
+            if (relay.settled) break;
+            onData(bytes);
+        }
+        if (relay.pendingEnd && !relay.settled) onEnd();
+        relay.pending = [];
+        relay.pendingEnd = false;
     }
 
     /**
@@ -613,6 +1081,8 @@ export class OpenWebContainer {
      * Container Lifecycle
      */
     async dispose(): Promise<void> {
+        if (this.disposed) return;
+        this.disposed = true;
         this.debugLog('Disposing container');
 
         // Stop all network servers
@@ -626,9 +1096,18 @@ export class OpenWebContainer {
         // Clear output callbacks
         this.outputCallbacks = [];
 
+        /* Release every host relay and the listener observer before the hub is disposed. */
+        this.stopWatchingListeners();
+        for (const relay of [...this.relays]) this.finishInbound(relay, true);
+        this.exposures.clear();
+        this.emitExposures();
+
         // Dispose network manager
         this.networkManager.dispose();
+        this.services.gatewayFetch = null;
         this.uplink?.close();
+        this.uplink = undefined;
+        this.network.setUplink(undefined);
 
         this.debugLog('Container disposed');
     }

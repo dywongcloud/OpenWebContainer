@@ -1,7 +1,9 @@
 /**
  * The gateway as a Vite plugin: the playground's own web server answers `/__owc/gateway/info` and upgrades `/__owc/gateway` to the
  * gateway's WebSocket, so a container in the page reaches databases through the machine that serves the page and nothing else has to be
- * started. It works in `vite` and `vite preview` and leaves Vite's own HMR upgrade alone (only the gateway's path is taken).
+ * started. It works in `vite` and `vite preview` and leaves Vite's own HMR upgrade alone (only the gateway's path is taken). Requests
+ * and upgrades whose Host is a gateway-minted `<label>.localhost` name are claimed by the gateway before Vite's middleware can serve
+ * playground files under that origin.
  *
  *     // vite.config.ts
  *     import { owcGateway } from '@open-web-container/gateway/vite';
@@ -48,9 +50,15 @@ export function owcGateway(pluginOptions: OwcGatewayPluginOptions = {}): OwcGate
 			if (!instance.handleRequest(request, response)) next();
 		});
 		server.httpServer?.on('upgrade', ((request: IncomingMessage, socket: Duplex, head: Buffer) => {
-			instance.handleUpgrade(request, socket, head);
+			/* a false return leaves the socket to Vite's own HMR listener; true (including an exposure refusal) has already answered it */
+			const claimed = instance.handleUpgrade(request, socket, head);
+			if (!claimed) return;
 		}) as never);
-		server.httpServer?.on('close', () => { void instance.close(); });
+		server.httpServer?.on('close', () => {
+			void instance.close().catch((error: unknown) => {
+				server.config.logger.warn(`  OpenWebContainer gateway: close failed (${error instanceof Error ? error.message : String(error)})`);
+			});
+		});
 		server.httpServer?.on('listening', (() => {
 			const address = (server.httpServer as unknown as { address?: () => { address?: string } | string | null }).address?.();
 			const host = typeof address === 'object' && address !== null ? address.address : undefined;

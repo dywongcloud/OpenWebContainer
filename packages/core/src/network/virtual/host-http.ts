@@ -6,15 +6,51 @@
  *    reads the raw response until its framing completes (Content-Length, chunked, or close).
  * 2. Observers: the guest http capabilities report when a server binds or releases a port, so the
  *    container's server list and listen callbacks stay in step with the hub.
+ * 3. Inbound targets: a host-owned duplex relay registers a target with the one host sink and opens
+ *    a loopback connection to a guest listener, carrying raw bytes in both directions.
  *
  * attachHostHttp installs the host sink (the only consumer of deliveries for HOST_PID owners). It is
  * idempotent per hub, so the NetworkManager that owns the hub calls it once.
  */
-import { HOST_PID, VirtualNetwork, VirtualSink } from './hub';
+import { HOST_PID } from './hub';
+import type { VirtualFamily, VirtualNetwork, VirtualProtocol, VirtualSink } from './hub';
 
 export interface GuestServerObserver {
     listen(pid: number, port: number): void;
     close(pid: number, port: number): void;
+}
+
+/** The two callbacks one host target owns. `fail` is required, so a throwing `event` is reported. */
+export interface HostTargetHandlers {
+    event(name: string, payload: unknown): void;
+    fail(error: unknown): void;
+}
+
+/** A registered host sink target. `release` is idempotent and removes only this target. */
+export interface HostTarget {
+    readonly id: number;
+    release(): void;
+}
+
+/** One binding the hub holds, copied before its table entry can be removed. */
+export interface ListenerInfo {
+    id: number;
+    ownerPid: number;
+    protocol: VirtualProtocol;
+    family: VirtualFamily;
+    address: string;
+    port: number;
+    path?: string;
+}
+
+export type ListenerEvent =
+    | { kind: 'listen' | 'close'; info: ListenerInfo }
+    | { kind: 'release'; ownerPid: number; infos: ListenerInfo[] };
+
+/** Receives the hub's listener lifecycle, or the error its own `change` raised. */
+export interface ListenerObserver {
+    change(event: ListenerEvent): void;
+    fail(error: unknown): void;
 }
 
 /** The request fields the preview path uses (a subset of the container's HostRequest). */
@@ -35,7 +71,7 @@ interface ParsedHead {
 interface HostHttpState {
     attached: boolean;
     nextTargetId: number;
-    targets: Map<number, (name: string, payload: unknown) => void>;
+    targets: Map<number, HostTargetHandlers>;
     observers: Set<GuestServerObserver>;
 }
 
@@ -60,6 +96,26 @@ function stateOf(network: VirtualNetwork): HostHttpState {
     return state;
 }
 
+/**
+ * Dispatches one host sink delivery. A throwing `event` removes its target and calls that target's
+ * `fail`; a throwing `fail` is propagated on a microtask, so no exception is swallowed inside the
+ * hub's delivery turn and no host callback can turn a guest call into a capability failure.
+ */
+function dispatch(state: HostHttpState, id: number, name: string, payload: unknown): void {
+    const handlers = state.targets.get(id);
+    if (handlers === undefined) return;
+    try {
+        handlers.event(name, payload);
+    } catch (error) {
+        state.targets.delete(id);
+        try {
+            handlers.fail(error);
+        } catch (failure) {
+            queueMicrotask(() => { throw failure; });
+        }
+    }
+}
+
 /** Installs the host sink that receives deliveries for HOST_PID owners. Idempotent per hub. */
 export function attachHostHttp(network: VirtualNetwork): void {
     const state = stateOf(network);
@@ -67,18 +123,60 @@ export function attachHostHttp(network: VirtualNetwork): void {
     state.attached = true;
     const sink: VirtualSink = {
         deliver(targetId, name, payload) {
-            const handler = state.targets.get(targetId);
-            if (handler) handler(name, payload);
+            dispatch(state, targetId, name, payload);
         },
         deliverBytes(targetId, name, bytes, meta) {
-            const handler = state.targets.get(targetId);
-            if (handler) handler(name, bytes === undefined ? meta : bytes);
+            dispatch(state, targetId, name, bytes === undefined ? meta : bytes);
         },
         holdRef() {
-            // host connections hold nothing alive: each request is bounded by its own timeout
+            // a registered target holds no kernel reference: its owner releases it when the stream ends
         },
     };
     network.setHostSink(sink);
+}
+
+/** Registers one target with the hub's host sink, installing that sink first and only once. */
+export function registerHostTarget(network: VirtualNetwork, handlers: HostTargetHandlers): HostTarget {
+    attachHostHttp(network);
+    const candidate: unknown = handlers;
+    if (typeof candidate !== 'object' || candidate === null
+        || typeof (candidate as HostTargetHandlers).event !== 'function'
+        || typeof (candidate as HostTargetHandlers).fail !== 'function') {
+        throw new TypeError('invalid host target handlers');
+    }
+    const state = stateOf(network);
+    const id = state.nextTargetId++;
+    state.targets.set(id, handlers);
+    let released = false;
+    return {
+        id,
+        release() {
+            if (released) return;
+            released = true;
+            if (state.targets.get(id) === handlers) state.targets.delete(id);
+        },
+    };
+}
+
+/**
+ * Opens a HOST_PID connection to the guest listener on `port`, so its caller can write raw bytes and
+ * read raw bytes back through the registered target. The IPv4 loopback is dialled first and ONLY a
+ * refused dial is retried on the IPv6 loopback, so a listener bound to either family is reachable.
+ * No hostname is passed: the dial never leaves the container through the uplink.
+ */
+export function openHostConnection(network: VirtualNetwork, port: number, targetId: number, peer?: { address: string; port: number }): number {
+    attachHostHttp(network);
+    try {
+        return network.connect({ ownerPid: HOST_PID, address: '127.0.0.1', port, targetId, remote: peer }).id;
+    } catch (error) {
+        if ((error as { code?: unknown } | undefined)?.code !== 'ECONNREFUSED') throw error;
+        return network.connect({ ownerPid: HOST_PID, address: '::1', port, targetId, remote: peer }).id;
+    }
+}
+
+/** Subscribes to the hub's authoritative listener lifecycle. Returns the unsubscribe function. */
+export function watchHostListeners(network: VirtualNetwork, observer: ListenerObserver): () => void {
+    return network.watchListeners(observer);
 }
 
 /** Subscribes to guest server bind and release events on a hub. Returns the unsubscribe function. */
@@ -372,20 +470,25 @@ export function requestGuestServer(network: VirtualNetwork, port: number, reques
             if (error) reject(error);
             else resolve(response as Response);
         };
-        state.targets.set(targetId, (name, payload) => {
-            if (settled) return;
-            try {
-                if (name === 'data') {
-                    if (reader.feed(payload as Uint8Array)) settle(undefined, reader.response());
-                /* 'reset' is the peer's RST (it destroyed the connection with unread data): no EOF
-                   follows it, so a body that is not already framed by its length is truncated. */
-                } else if (name === 'end' || name === 'close' || name === 'reset') {
-                    if (reader.end()) settle(undefined, reader.response());
-                    else settle(protocolError('ECONNRESET', 'socket hang up'));
+        state.targets.set(targetId, {
+            event(name, payload) {
+                if (settled) return;
+                try {
+                    if (name === 'data') {
+                        if (reader.feed(payload as Uint8Array)) settle(undefined, reader.response());
+                    /* 'reset' is the peer's RST (it destroyed the connection with unread data): no EOF
+                       follows it, so a body that is not already framed by its length is truncated. */
+                    } else if (name === 'end' || name === 'close' || name === 'reset') {
+                        if (reader.end()) settle(undefined, reader.response());
+                        else settle(protocolError('ECONNRESET', 'socket hang up'));
+                    }
+                } catch (error) {
+                    settle(error);
                 }
-            } catch (error) {
+            },
+            fail(error) {
                 settle(error);
-            }
+            },
         });
         try {
             connectionId = network.connect({ ownerPid: HOST_PID, address: '127.0.0.1', port, targetId }).id;

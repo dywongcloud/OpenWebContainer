@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { ContainerManager, discoverGateway } from '@open-web-container/api';
+import { ContainerManager, discoverGateway, inspectGateway } from '@open-web-container/api';
+import type { Exposed, GatewayConfig, GatewayInfo } from '@open-web-container/api';
 
 /*
  * One container for the page.
@@ -13,10 +14,24 @@ import { ContainerManager, discoverGateway } from '@open-web-container/api';
  */
 let pageContainer: ContainerManager | null = null;
 
+/** Gateway discovery is repeated: a gateway restart mints a NEW token, and a page that kept the old
+    one could never reconnect. configureGateway no-ops on a byte-equal config, so a steady poll does
+    not disturb a live uplink. No token is logged, stored in a URL or kept in component state. */
+const GATEWAY_POLL_MS = 5000;
+
+function configOf(info: GatewayInfo): GatewayConfig {
+    return {
+        uplink: { url: info.url, token: info.token, gatewayFetchUrl: info.fetchUrl },
+        gatewayFetch: { gatewayFetchUrl: info.fetchUrl, gatewayFetchToken: info.token }
+    };
+}
+
 export function useContainer() {
     const containerRef = useRef<ContainerManager | null>(null);
     const [ready, setReady] = useState(false);
     const [servers, setServers] = useState<number[]>([]);
+    const [gatewayEnabled, setGatewayEnabled] = useState(false);
+    const [exposures, setExposures] = useState<Exposed[]>([]);
 
     useEffect(() => {
         if (!pageContainer) {
@@ -31,6 +46,7 @@ export function useContainer() {
                 guestBudgetMs: budget,
                 /* a gateway on the page's own server (vite.config.ts) lets the container reach databases over TCP */
                 uplink: () => discoverGateway(),
+                onExposure: (list) => setExposures(list),
                 onServerListen: (port) => {
                     console.log('Server listening on port', port);
                     setServers((listening) => Array.from(new Set([...listening, port])));
@@ -50,6 +66,39 @@ export function useContainer() {
             console.error('Container failed to initialize:', error);
         });
     }, []);
+
+    useEffect(() => {
+        if (!ready || !containerRef.current) return;
+        let stopped = false;
+        let inFlight = false;
+        const container = containerRef.current;
+        const poll = async (): Promise<void> => {
+            if (stopped || inFlight) return;
+            inFlight = true;
+            try {
+                const state = await inspectGateway();
+                if (stopped) return;
+                if (state.status !== 'enabled') {
+                    setGatewayEnabled(false);
+                    return;
+                }
+                await container.configureGateway(configOf(state.info));
+                if (!stopped) setGatewayEnabled(true);
+            } catch (error) {
+                /* A discovery failure is not a fatal page error: the container keeps working with
+                   whatever gateway configuration it already has. One line, no token in the message. */
+                if (!stopped) console.warn('Gateway discovery failed:', error instanceof Error ? error.message : String(error));
+            } finally {
+                inFlight = false;
+            }
+        };
+        void poll();
+        const timer = setInterval(() => { void poll(); }, GATEWAY_POLL_MS);
+        return () => {
+            stopped = true;
+            clearInterval(timer);
+        };
+    }, [ready]);
 
     useEffect(() => {
         if (!containerRef.current || !ready) return
@@ -89,9 +138,19 @@ export function useContainer() {
         }
     }, [ready]);
 
+    /** Guest-asked exposure. The gateway mints the host name and port; no client value is echoed. */
+    const exposePort = async (port: number, kind: Exposed['kind']): Promise<Exposed> => {
+        const container = containerRef.current;
+        if (!container) throw new Error('the container is not ready');
+        return container.expose(port, kind);
+    };
+
     return {
         ready,
         container: containerRef.current,
-        servers
+        servers,
+        gatewayEnabled,
+        exposures,
+        exposePort
     };
 }

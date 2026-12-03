@@ -1,4 +1,5 @@
 import { useState, useCallback, useEffect, useRef } from "react";
+import { safeExposureHref } from "@open-web-container/api";
 import Terminal from "./components/Terminal";
 import { useContainer } from "./hooks/useContainer";
 import Editor from "@monaco-editor/react";
@@ -14,7 +15,9 @@ import { needsPackages, restartDirectory, restartLine, withInstall } from "./per
 import { previewUrl, setPreviewPorts, startPreviewGateway } from "./preview/gateway";
 
 export default function App() {
-	const { ready: containerReady, container, servers } = useContainer();
+	const { ready: containerReady, container, servers, gatewayEnabled, exposures, exposePort } = useContainer();
+	const [exposeBusy, setExposeBusy] = useState<number | null>(null);
+	const [exposeError, setExposeError] = useState("");
 	const {
 		ready: shellReady,
 		output,
@@ -35,6 +38,21 @@ export default function App() {
 	const lastCommandRef = useRef("");
 	const [serverCommands, setServerCommands] = useState<SnapshotServer[]>([]);
 	const [restored, setRestored] = useState<SnapshotMeta | null>(null);
+
+	/* Guest-asked exposure: the gateway mints the host name and port. One busy port at a time;
+	   a refusal is shown to the user, never swallowed and never logged with gateway details. */
+	const handleExpose = useCallback(async (port: number) => {
+		if (exposeBusy !== null) return;
+		setExposeBusy(port);
+		setExposeError("");
+		try {
+			await exposePort(port, "http");
+		} catch {
+			setExposeError(`Could not expose :${port}. Check that the gateway is on.`);
+		} finally {
+			setExposeBusy(null);
+		}
+	}, [exposeBusy, exposePort]);
 
 	/* The line being typed, kept so a port that starts listening can be remembered with the
 	   command that started it -- a reload can then run the line again and have the server back. */
@@ -274,6 +292,24 @@ server.listen(PORT, () => {
 								Preview :{port}
 							</a>
 						))}
+					<span className={`text-xs px-2 py-1 rounded ${gatewayEnabled ? "bg-green-800 text-green-200" : "bg-gray-700 text-gray-400"}`} title="Network egress outside the container">
+						Network: {gatewayEnabled ? "gateway on" : "off"}
+					</span>
+					{servers.map((port) => (
+						<button key={`expose-${port}`} onClick={() => { void handleExpose(port); }} disabled={!gatewayEnabled || exposeBusy !== null}
+							className="text-xs text-gray-300 hover:text-white disabled:opacity-40" title="Ask the gateway for a host name that reaches this server">
+							{exposeBusy === port ? "Exposing…" : `Expose :${port}`}
+						</button>
+					))}
+					{exposures.map((exposure) => {
+						const href = safeExposureHref(exposure.url);
+						return href === null ? null : (
+							<a key={exposure.id} href={href} target="_blank" rel="noreferrer" className="text-xs text-green-400 hover:text-green-300 underline">
+								{href}
+							</a>
+						);
+					})}
+					{exposeError !== "" && <span className="text-xs text-red-400">{exposeError}</span>}
 				</div>
 				<div className="flex space-x-4">
 					{/* Standard menu */}

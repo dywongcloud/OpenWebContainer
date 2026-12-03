@@ -10,7 +10,7 @@
 
 ## What this actually is
 
-OpenWebContainer is a browser-hosted, Node-compatible container. It runs your JavaScript inside **QuickJS in a Web Worker**, with a virtual file system, processes, an interactive shell, `npm`, a virtual loopback network, and a service-worker preview gateway that turns an HTTP server inside the container into a page you can browse. It is **not** a Docker container, **not** a Node process running on your host, and **not** a complete clone of Node: it is a compatibility layer whose behaviour is measured, case by case, against host Node v24.15.0. Everything lives in the browser page — there is no server to provision, no binary to install on a machine, and no process on your host to clean up.
+OpenWebContainer is a browser-hosted, Node-compatible container. It runs your JavaScript inside **QuickJS in a Web Worker**, with a virtual file system, processes, an interactive shell, `npm`, a virtual loopback network, and a service-worker preview gateway that turns an HTTP server inside the container into a page you can browse. It is **not** a Docker container, **not** a Node process running on your host, and **not** a complete clone of Node: it is a compatibility layer whose behaviour is measured, case by case, against host Node v24.15.0. By default everything lives in the browser page — no server to provision, no binary to install on a machine, and no process on your host to clean up. The optional gateway (`packages/gateway`, `OWC_GATEWAY=1`, [docs/external-databases.md](docs/external-databases.md)) is a separate Node process on the machine that serves the page; its frames carry real TCP/DNS egress and guest-asked inbound exposure, and its web server hosts the policy-judged buffered REST/fetch proxy (`packages/gateway/src/protocol.ts:35-62` declares the `FETCH` / `FETCH_HEAD` wire frames, which are RESERVED for a future streaming path and are NOT implemented). It is off by default and is not part of the container runtime.
 
 ![OpenWebContainer architecture](./images/architecture.png)
 
@@ -72,7 +72,7 @@ flowchart TB
   SW -->|HTTP response| IB
 ```
 
-**Text alternative.** The React UI creates one `ContainerManager` for the page. `ContainerManager` owns a `WorkerBridge`, produces `VirtualProcess` objects and uses `IframeBridge` for previews. `WorkerBridge` turns core's `worker-code` export into a Blob Worker and sends it `postMessage` requests; the worker's `self.onmessage` switch in `worker-entry.ts` constructs `OpenWebContainer`. That class owns the ZenFS virtual file system, the process manager and the virtual network. The process manager dispatches to the `node`, `sh` and `npm` executors. The `node` executor reaches the file system and the network through the host bridge, and reaches host-realm `WebAssembly` through `host.wasm`; the shell dispatches `git` as a module command over the same file system; the npm executor fetches packuments and tarballs through the page's `fetch`. A guest HTTP server receives requests through `handleHttpRequest`, and the service worker answers the browser after the preview gateway has forwarded the request. No arrow leaves the browser except the npm registry fetch. Sources: `packages/api/src/container/container.ts:8-33`, `packages/api/src/worker/bridge.ts:130-140`, `packages/core/src/worker-entry.ts:10-35`, `packages/core/src/container.ts:55`, `apps/playground/public/owc-sw.js:83-90`, `apps/playground/src/preview/gateway.ts:113-155`.
+**Text alternative.** The React UI creates one `ContainerManager` for the page. `ContainerManager` owns a `WorkerBridge`, produces `VirtualProcess` objects and uses `IframeBridge` for previews. `WorkerBridge` turns core's `worker-code` export into a Blob Worker and sends it `postMessage` requests; the worker's `self.onmessage` switch in `worker-entry.ts` constructs `OpenWebContainer`. That class owns the ZenFS virtual file system, the process manager and the virtual network. The process manager dispatches to the `node`, `sh` and `npm` executors. The `node` executor reaches the file system and the network through the host bridge, and reaches host-realm `WebAssembly` through `host.wasm`; the shell dispatches `git` as a module command over the same file system; the npm executor fetches packuments and tarballs through the page's `fetch`. A guest HTTP server receives requests through `handleHttpRequest`, and the service worker answers the browser after the preview gateway has forwarded the request. In this no-gateway diagram no arrow leaves the browser except the npm registry fetch. With the optional gateway, judged destinations, guest-asked `<label>.localhost` exposure hosts and the REST/fetch proxy are additional surfaces described in [docs/external-databases.md](docs/external-databases.md) and frozen at `packages/gateway/src/protocol.ts:54-61`; the fenced block above does not draw them. Sources: `packages/api/src/container/container.ts:8-33`, `packages/api/src/worker/bridge.ts:130-140`, `packages/core/src/worker-entry.ts:10-35`, `packages/core/src/container.ts:55`, `apps/playground/public/owc-sw.js:83-90`, `apps/playground/src/preview/gateway.ts:113-155`.
 
 ### Container lifecycle
 
@@ -112,14 +112,14 @@ The [Architecture page](docs/architecture.md#diagrams) adds the boot sequence, p
 | It is not | Because |
 | --- | --- |
 | A Docker container | No Linux kernel, no OS image, no host process. The "container" is a QuickJS context plus a virtual file system inside a Web Worker. |
-| A host Node process | Nothing is installed on your machine and nothing runs in Node. The `node` command is a guest executor implemented over QuickJS. |
+| A host Node process | The container itself installs nothing and its `node` command is a guest executor over QuickJS. The optional gateway is a separate Node process on the machine that serves the page (`packages/gateway/package.json`), off by default. |
 | A complete Node clone | Compatibility is measured case by case against host Node v24.15.0. Real packages, built-ins, streams, `crypto`, `worker_threads`, HTTP servers and WASM do run, but some namespaces are narrower and six WPT URL deviations plus 20 IDNA cases remain. |
-| A way to reach a database over TCP | The network is virtual loopback. Use HTTP/API-accessible services instead. |
+| A way to reach a database over TCP without a gateway | The virtual network is loopback-only. With the optional gateway (`OWC_GATEWAY=1`) real TCP clients such as the PostgreSQL and Redis drivers connect through the machine that serves the page ([docs/external-databases.md](docs/external-databases.md), `AGENTS.md:278`); without it, use HTTP/API-accessible services. |
 | An isolated-by-default host page | Cross-origin isolation headers (COOP/COEP) are the host page's responsibility, not the runtime's. |
 
 ### How compatibility is decided
 
-Every case runs the same script on host Node v24.15.0 and in one fresh container process, and compares **stdout, stderr and exit code**. A fix is recorded only when all three agree, usually at two memory points. The repository has no `.github/workflows`, so those measurements are not CI-verified; see [Compatibility](docs/compatibility.md) and the [verbatim notes archive](docs/reference/compatibility-notes.md).
+Every case runs the same script on host Node v24.15.0 and in one fresh container process, and compares **stdout, stderr and exit code**. A fix is recorded only when all three agree, usually at two memory points. The repository has no `.github/workflows`, so those measurements are not CI-verified; the two `.claude/workflows` scripts documented in [docs/workflows.md](docs/workflows.md) are agent-workflow definitions, not CI jobs. See [Compatibility](docs/compatibility.md) and the [verbatim notes archive](docs/reference/compatibility-notes.md).
 
 ## Git in the container
 
@@ -150,14 +150,14 @@ To write your first file and run it, see [Getting started](docs/getting-started.
 - WebAssembly modules, including real npm packages that ship WASM.
 - Real packages installed from the npm registry (`lodash`, `prettier`, `xlsx`, `cheerio`, `hash-wasm`, and others) with their dependency trees.
 - Node built-ins: `path`, `events`, `util`, `assert`, `fs`, `crypto`, streams, `http`, `https`, `http2`, `net`, `dgram`, `dns`, `child_process`, `worker_threads` and `cluster`, plus Web Streams and the usual web globals.
-- HTTP servers listening on container ports, reached through the preview gateway at `/__owc/preview/<port>/...`.
+- HTTP servers listening on container ports, reached through the preview gateway at `/__owc/preview/<port>/...` and, when a guest asks for an exposure with the optional gateway on, through a gateway-minted `<label>.localhost` HTTP/WebSocket host or a gateway-allocated loopback raw-TCP port (`packages/gateway/src/protocol.ts:234-270`, [docs/external-databases.md](docs/external-databases.md#guest-asked-inbound-exposure-and-the-rest-proxy)).
 
 ## What you need to be aware of
 
-This is the most important section. The container is deliberately *not* a general-purpose server:
+This is the most important section. The container is deliberately *not* a general-purpose public server: with the optional gateway, guest-asked exposures are loopback-only by default, every label/port/id is minted by the gateway, and hosted public exposure is not provided (`packages/gateway/src/protocol.ts:234-258`, [docs/external-databases.md](docs/external-databases.md#not-there-yet)).
 
-- **No outbound raw TCP or UDP without a gateway.** The virtual network is loopback-only, between processes of one container. With the optional gateway (`OWC_GATEWAY=1`, [docs/external-databases.md](docs/external-databases.md)) TCP clients such as the PostgreSQL and Redis drivers connect through the machine that serves the page; without it they cannot, and UDP never leaves.
-- **Guest `fetch` is the container's own undici**, served over its own `http`/`https` client. It is not browser `fetch` and not host undici, so do not assume CORS, preflight, connection, stream or redirect behaviour matches either.
+- **No outbound raw TCP or UDP without a gateway.** The virtual network is loopback-only, between processes of one container. With the optional gateway (`OWC_GATEWAY=1`, [docs/external-databases.md](docs/external-databases.md)) TCP clients such as the PostgreSQL and Redis drivers connect through the machine that serves the page; without it they cannot, and UDP never leaves. With the gateway on, the same authenticated WebSocket also carries guest-asked loopback inbound exposure, and the gateway's web server hosts a policy-judged REST/fetch proxy (`packages/gateway/src/protocol.ts:54-61`, `packages/gateway/package.json:28`); the buffered `POST /__owc/gateway/fetch` endpoint is unary only (`packages/gateway/src/protocol.ts:54-55,211-232` declares only the `FetchRequest` / `FetchHead` shapes); the `FETCH`/`FETCH_HEAD` wire frames are RESERVED for a future streaming path and are NOT implemented, and an authenticated FETCH frame is refused as Unsupported by `packages/gateway/src/server.ts`.
+- **Guest `fetch` is the container's own undici**, served over its own `http`/`https` client. It is not browser `fetch` and not host undici, so do not assume CORS, preflight, connection, stream or redirect behaviour matches either. The gateway route is chosen per request by `decideRoute` from explicit inputs, not a change to that client (`packages/core/src/process/executors/node/runtime/capabilities/http.ts`, implementation contract G4).
 - **Cross-origin isolation is the host page's job.** A host must serve `Cross-Origin-Opener-Policy: same-origin` together with `Cross-Origin-Embedder-Policy: require-corp` (or `credentialless`). A recorded Chrome measurement at `:5173` found `crossOriginIsolated=false` and `typeof SharedArrayBuffer=undefined`; `apps/playground/vite.config.ts` now declares both headers, but check the actual response headers of your deployment before relying on shared memory.
 - **One host thread, pinned to QuickJS.** There is no second thread to preempt a busy worker. A runaway guest is stopped from inside by a QuickJS interrupt handler after a 30000 ms default budget (`guestBudgetMs`), not by a host timer. Some language behaviour and the small `Intl` placeholder subset come from the pinned engine.
 - **Some Node surfaces are partial.** `fs.glob`/`globSync` are absent; `node:util` exposes 22 of the host's 35 names; several built-in namespaces are narrower than host Node's.
@@ -172,10 +172,12 @@ Read [Known limitations](docs/known-limitations.md) before you plan an applicati
 | --- | --- |
 | [docs/README.md](docs/README.md) | Index of every page |
 | [Getting started](docs/getting-started.md) | Prerequisites, install, first container, first command, preview ports |
-| [Architecture](docs/architecture.md) | Worker, QuickJS, host bridge, ZenFS, executors, virtual network, preview gateway, UI |
+| [Architecture](docs/architecture.md) | Worker, QuickJS, host bridge, ZenFS, executors, virtual network, preview gateway, optional-gateway ingress/egress, UI |
 | [API reference](docs/api.md) | The real `OpenWebContainer` and `ContainerManager` methods and events |
 | [Compatibility](docs/compatibility.md) | The target, spec baselines and measured conformance numbers |
 | [Known limitations](docs/known-limitations.md) | User-facing boundaries, each with its measured basis |
+| [External databases](docs/external-databases.md) | Gateway egress, guest-asked inbound exposure, the unary REST/fetch proxy, policy, limits, what remains open |
+| [Recursive workflows](docs/workflows.md) | The two checked-in `.claude/workflows` scripts and their exact `Workflow` tool invocations |
 | [Development](docs/development.md) | Real scripts, build order and turbo tasks |
 | [Troubleshooting](docs/troubleshooting.md) | Problems actually seen in this repository |
 | [Architecture diagrams](docs/architecture.md#diagrams) | Nine maintained Mermaid system diagrams with pinned source paths. |
@@ -193,7 +195,10 @@ Read [Known limitations](docs/known-limitations.md) before you plan an applicati
 │                            process executors (node, sh, npm), virtual network hub
 ├── packages/api/             browser-facing layer: ContainerManager, WorkerBridge,
 │                            VirtualProcess events, IframeBridge previews
+├── packages/gateway/         optional Node gateway: TCP/DNS egress, inbound exposure,
+│                            REST/fetch proxy, check:gateway chain
 ├── docs/                     this documentation
+├── .claude/workflows/        two recursive verification Workflow scripts
 ├── images/architecture.png   architecture diagram
 ├── scripts/                  repository scripts (including the staged-secrets check)
 ├── closes/                   one record per closed compatibility row
@@ -201,10 +206,11 @@ Read [Known limitations](docs/known-limitations.md) before you plan an applicati
 └── turbo.json                turbo task graph
 ```
 
-The repository is a pnpm workspace with three packages and no `.github/workflows` directory:
+The repository is a pnpm workspace with four workspace packages (plus the root manifest) and no `.github/workflows` directory; the `.claude/workflows` scripts are agent workflows, not CI ([docs/workflows.md](docs/workflows.md)):
 
 - `packages/core` is published as `@open-web-container/core` and exposes `.` and `./worker-code`.
 - `packages/api` is published as `@open-web-container/api` and depends on core via `workspace:*`.
+- `packages/gateway` is published as `@open-web-container/gateway`, depends on `ws` (`packages/gateway/package.json:33-35`, `pnpm-lock.yaml:195-199`) and owns the `check:gateway` chain (`packages/gateway/package.json:28`).
 - `apps/playground` is private, uses Vite 5 and React 18, and is the only application in the workspace.
 - `closes/` holds one record per closed compatibility row; `scripts/` holds repository tooling.
 
@@ -212,7 +218,7 @@ The playground imports `@open-web-container/api`; that package depends on `@open
 
 ## Development
 
-`pnpm dev` runs `turbo run dev --parallel`; `pnpm playground` filters to the playground; `pnpm build` runs `turbo run build`. The core package builds its guest bundles before the worker bundle, in the order `build:napi-guest`, `build:quic-guest`, `build:worker`, `build:main`. The root `pnpm test` script is a placeholder that exits 1 — there is no root test runner. See [Development](docs/development.md) for the full script table, and [CONTRIBUTING.md](CONTRIBUTING.md) for the contribution workflow.
+`pnpm dev` runs `turbo run dev --parallel`; `pnpm playground` filters to the playground; `pnpm build` runs `turbo run build`. The core package builds its guest bundles before the worker bundle, in the order `build:napi-guest`, `build:quic-guest`, `build:worker`, `build:main`. The root `pnpm test` script is a placeholder that exits 1 — there is no root test runner. The gateway's `check:gateway` chain runs `check-gateway.mts`, `check-wire.mts`, `check-inbound.mts` and `check-gateway-fetch.mts` (`packages/gateway/package.json:28`); core's `check:uplink` runs `scripts/check-uplink-gate.mjs` (`packages/core/package.json:13`). Those are script names, not a claim that a check was run or passed by the documentation lane. See [Development](docs/development.md) for the full script table, and [CONTRIBUTING.md](CONTRIBUTING.md) for the contribution workflow.
 
 ## Contributing
 

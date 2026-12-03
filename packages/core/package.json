@@ -10,7 +10,7 @@
 		"build:napi-guest": "node scripts/build-napi-guest.mjs",
 		"build:ca-roots": "node scripts/build-ca-roots.mjs",
 		"build:uplink-protocol": "node scripts/build-uplink-protocol.mjs",
-		"check:uplink": "node scripts/build-uplink-protocol.mjs --check && node scripts/build-ca-roots.mjs --check && tsx scripts/check-uplink.mts && tsx scripts/check-uplink-guest.mts && tsx scripts/check-uplink-tls.mts",
+		"check:uplink": "node scripts/check-uplink-gate.mjs",
 		"build:quic-guest": "node scripts/build-quic-guest.mjs",
 		"build:worker": "mkdir -p src/generated && BUILD_TARGET=worker tsup",
 		"build:main": "tsup",
@@ -20,7 +20,8 @@
 		"typecheck": "tsc --noEmit",
 		"check-types": "tsc --noEmit",
 		"check:next-runtime": "tsx scripts/check-next-runtime.mts",
-		"prepublishOnly": "npm run clean && npm run build"
+		"prepublishOnly": "npm run clean && npm run build",
+		"check:uplink:gate": "node scripts/check-uplink-gate.mjs"
 	},
 	"files": [
 		"dist"

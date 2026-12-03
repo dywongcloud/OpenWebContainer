@@ -2,7 +2,7 @@
 /**
  * owc-gateway: the gateway as its own web server, for a host that is not a Vite dev server. It can also serve a built playground from
  * the same origin (with the cross-origin-isolation headers the container needs), which makes one process the "dedicated host" that
- * gives a browser tab real TCP, DNS and (soon) reachable servers.
+ * gives a browser tab real TCP, DNS, loopback inbound exposures and buffered HTTP fetching.
  *
  *     owc-gateway --static apps/playground/dist --port 8787 --allow-host 5432,6379
  */
@@ -29,6 +29,8 @@ const HELP = `owc-gateway [options]
 
 Environment: OWC_GATEWAY_ALLOW, OWC_GATEWAY_DENY, OWC_GATEWAY_ALLOW_HOST, OWC_GATEWAY_ALLOWED_HOSTS, OWC_GATEWAY_ALLOWED_ORIGINS, OWC_GATEWAY_TOKEN.
 With no rules only public addresses are reachable. Put authentication in front of any server that is not on loopback.
+Exposures are loopback-only even with --allow-remote: <label>.localhost HTTP names and allocated TCP ports are never served to
+remote peers, and the .localhost namespace is reserved (it cannot be listed in --allowed-host).
 `;
 
 const TYPES: Record<string, string> = {
@@ -122,7 +124,15 @@ async function main(): Promise<void> {
 		process.stdout.write(`owc-gateway listening on http://${host.includes(':') ? `[${host}]` : host}:${shown}${gateway.path}\n  policy: ${describePolicy(options)}\n${root === null ? '' : `  serving ${root}\n`}`);
 		if (!loopback) process.stderr.write('  WARNING: this server is not on loopback. The page it serves is handed a token that opens real network access: put authentication in front of it.\n');
 	});
-	const stop = () => { void gateway.close().then(() => { server.closeAllConnections(); server.close(() => process.exit(0)); }); };
+	const stop = () => {
+		void gateway.close().then(() => {
+			server.closeAllConnections();
+			server.close(() => process.exit(0));
+		}).catch((error: unknown) => {
+			process.stderr.write(`owc-gateway: close failed (${error instanceof Error ? error.message : String(error)})\n`);
+			process.exit(1);
+		});
+	};
 	process.on('SIGINT', stop);
 	process.on('SIGTERM', stop);
 }

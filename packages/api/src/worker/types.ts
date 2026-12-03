@@ -1,3 +1,5 @@
+import type { Exposed, GatewayConfig, GatewayFetchConfig } from '../container/types';
+
 export type SpawnPayload = {
     command: string;
     args: string[];
@@ -35,7 +37,10 @@ export interface WorkerInitOptions {
     coep?: 'require-corp' | 'credentialless' | 'none';
     guestBudgetMs?: number;
     asyncLowering?: boolean;
-    uplink?: { url: string; token: string; retryMs?: number };
+    /** Optional gateway WebSocket uplink; gatewayFetchUrl is the page-derived POST fetch endpoint. */
+    uplink?: { url: string; token: string; retryMs?: number; gatewayFetchUrl?: string } | null;
+    /** Optional explicit gateway fetch proxy configuration; null leaves http.fetch on the browser path. */
+    gatewayFetch?: GatewayFetchConfig | null;
 }
 
 export interface HttpRequestPayload {
@@ -122,6 +127,8 @@ export type WorkerRequestMessage =
     | { type: 'deleteDirectory'; payload: FileSystemPayload['deleteDirectory']; }
     | { type: 'httpRequest'; payload: {request:HttpRequestPayload; port:number} }
     | { type: 'listServers' }
+    | { type: 'configureGateway'; payload: GatewayConfig | null }
+    | { type: 'expose'; payload: { port: number; kind: Exposed['kind'] } }
     ;
 
 
@@ -160,6 +167,10 @@ export type WorkerResponseMessage =
     | { type: 'serverList'; payload: GetServersResponsePayload }
     | { type: 'onServerListen'; payload: ServerListenPayload }
     | { type: 'onServerClose'; payload: ServerClosePayload }
+    | { type: 'gatewayConfigured'; payload: { enabled: boolean } }
+    | { type: 'exposed'; payload: { exposure: Exposed } }
+    /** id-less broadcast: a full snapshot, never a delta, so stale gateway-minted URLs vanish on a restart. */
+    | { type: 'onExposure'; payload: { exposures: Exposed[] } }
 
 
 export type WorkerMessage = WorkerMessageBase & (WorkerRequestMessage | WorkerResponseMessage);

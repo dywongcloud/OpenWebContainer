@@ -27,12 +27,18 @@ self.onmessage = async function (e: MessageEvent<WorkerMessage>) {
             // Initialize container when worker starts
             container = new OpenWebContainer({ debug: payload.debug,
                 guestBudgetMs: payload.guestBudgetMs,
-                uplink: payload.uplink,
+                uplink: payload.uplink ?? null,
+                gatewayFetch: payload.gatewayFetch ?? null,
                 onServerListen:(port)=>{
                     sendWorkerResponse({ type: 'onServerListen', id, payload:{port} });
                 },
                 onServerClose:(port)=>{
                     sendWorkerResponse({ type: 'onServerClose', id, payload:{port} });
+                },
+                /* An id-less broadcast: any id-bearing message would resolve a pending request of
+                   that id regardless of its type, so an exposure snapshot must never carry one. */
+                onExposure:(exposures)=>{
+                    sendWorkerResponse({ type: 'onExposure', payload: { exposures } });
                 }
              });
             // Send back confirmation
@@ -125,6 +131,24 @@ self.onmessage = async function (e: MessageEvent<WorkerMessage>) {
             }
             break;
 
+        case 'configureGateway':
+            try {
+                const gateway = e.data.payload;
+                container.configureGateway(gateway);
+                sendWorkerResponse({ type: 'gatewayConfigured', id, payload: { enabled: gateway !== null } });
+            } catch (error) {
+                sendWorkerResponse({ type: 'error', id, payload: { error: fixedError(error) } });
+            }
+            break;
+        case 'expose':
+            try {
+                const { port, kind } = e.data.payload;
+                const exposure = await container.expose(port, kind);
+                sendWorkerResponse({ type: 'exposed', id, payload: { exposure } });
+            } catch (error) {
+                sendWorkerResponse({ type: 'error', id, payload: { error: fixedError(error) } });
+            }
+            break;
         case 'dispose':
             try {
                 await container.dispose();
@@ -322,6 +346,15 @@ self.onmessage = async function (e: MessageEvent<WorkerMessage>) {
             break;
     }
 };
+
+/**
+ * A fixed, token-free answer. An upstream error string can carry a gateway URL or handshake detail,
+ * so no part of it is echoed back to the page or into a console line. The parameter is accepted so
+ * every caught exception is explicitly handled at its call site.
+ */
+function fixedError(_error: unknown): string {
+    return 'the gateway operation could not be completed';
+}
 
 function sendWorkerResponse(response: WorkerResponse) {
     self.postMessage(response);

@@ -11,6 +11,9 @@
  *   OWC_GATEWAY_TOKEN=...              a fixed token (default: a new random one at every start)
  *   OWC_GATEWAY_ALLOW_REMOTE=1         serve peers that are not on this machine (only behind something that authenticates them)
  *   OWC_GATEWAY_SHARED=1               a gateway several people use: no allow rule can open a private address, refusals do not describe the network
+ *
+ * The `.localhost` namespace is reserved for `<label>.localhost` exposures. A Host name under it may never appear in
+ * OWC_GATEWAY_ALLOWED_HOSTS: control routes (including the token-bearing /info endpoint) answer only on exact loopback names.
  */
 import { DEFAULT_ALLOWED_HOSTS } from './access.js';
 import type { GatewayOptions } from './server.js';
@@ -35,6 +38,12 @@ export function optionsFromEnvironment(env: Record<string, string | undefined> =
 		}
 	}
 	const shared = ['1', 'true', 'on'].includes(env.OWC_GATEWAY_SHARED ?? '');
+	const allowedHosts = [...(base.access?.allowedHosts ?? DEFAULT_ALLOWED_HOSTS), ...list(env.OWC_GATEWAY_ALLOWED_HOSTS)];
+	for (const entry of allowedHosts) {
+		if (entry.toLowerCase().replace(/\.$/, '').endsWith('.localhost')) {
+			throw new Error(`OWC_GATEWAY_ALLOWED_HOSTS: "${entry}" is reserved for <label>.localhost exposures; control routes answer only on exact loopback names`);
+		}
+	}
 	return {
 		...base,
 		token: env.OWC_GATEWAY_TOKEN || base.token,
@@ -42,7 +51,7 @@ export function optionsFromEnvironment(env: Record<string, string | undefined> =
 		policy: { ...base.policy, allow, deny: [...(base.policy?.deny ?? []), ...list(env.OWC_GATEWAY_DENY)], aliases, overridable: shared ? [] : base.policy?.overridable },
 		access: {
 			allowRemote: ['1', 'true', 'on'].includes(env.OWC_GATEWAY_ALLOW_REMOTE ?? '') || base.access?.allowRemote,
-			allowedHosts: [...(base.access?.allowedHosts ?? DEFAULT_ALLOWED_HOSTS), ...list(env.OWC_GATEWAY_ALLOWED_HOSTS)],
+			allowedHosts,
 			allowedOrigins: [...(base.access?.allowedOrigins ?? []), ...list(env.OWC_GATEWAY_ALLOWED_ORIGINS)],
 		},
 	};

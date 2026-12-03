@@ -381,6 +381,7 @@ export class Policy {
 	readonly aliases: ReadonlyMap<string, string>;
 	private readonly overridable: ReadonlySet<AddressClass>;
 	private readonly ownPorts = new Set<number>();
+	private readonly exposurePorts = new Set<number>();
 	private readonly ownAddressList: () => string[];
 	private ownCache: { at: number; keys: Set<string> } | null = null;
 
@@ -422,6 +423,19 @@ export class Policy {
 		this.ownPorts.add(port);
 	}
 
+	/** A loopback bridge port an exposure owns. Unlike the web server port it is released when the exposure closes. */
+	denyExposurePort(port: number): void {
+		this.exposurePorts.add(port);
+	}
+
+	releaseExposurePort(port: number): void {
+		this.exposurePorts.delete(port);
+	}
+
+	private isOwnPort(port: number): boolean {
+		return this.ownPorts.has(port) || this.exposurePorts.has(port);
+	}
+
 	/** Whether an address a name resolved to may be shown to the container: its class is open, or an allow rule covers it on some port. */
 	visible(name: string, address: string): boolean {
 		const cls = this.classOf(address);
@@ -461,7 +475,7 @@ export class Policy {
 				firstRefusal ||= `${name}:${port} (${candidate.address}) matches a deny rule`;
 				continue;
 			}
-			if (cls !== 'public' && this.ownPorts.has(port)) {
+			if (cls !== 'public' && this.isOwnPort(port)) {
 				firstRefusal ||= `port ${port} is this gateway's own web server`;
 				continue;
 			}

@@ -22,6 +22,16 @@ export const SUBPROTOCOL = 'owc-gw.v1';
 /** A bearer token travels as a second subprotocol, `owc-token.<token>`, so it never appears in a URL or a log line. */
 export const TOKEN_SUBPROTOCOL_PREFIX = 'owc-token.';
 
+/**
+ * Raw body cap of the buffered fetch endpoint, shared by both ends. The endpoint answers JSON with a
+ * base64 body: 4/3 of 11 MiB plus bounded headers and URL fits inside MAX_FETCH_JSON_BYTES, so a
+ * response the endpoint accepts can never be refused by the guest's JSON reader. The guest checks
+ * the same constant before it sends a request body.
+ */
+export const MAX_FETCH_BODY_BYTES = 11 * 1024 * 1024;
+/** Hard cap on one JSON fetch request or answer, enforced on both sides of the endpoint. */
+export const MAX_FETCH_JSON_BYTES = 16 * 1024 * 1024;
+
 export const Type = {
 	// session
 	Welcome: 0x81,
@@ -38,7 +48,9 @@ export const Type = {
 	// dns
 	Resolve: 0x10,
 	Resolved: 0x90,
-	// http
+	// http: RESERVED, NOT IMPLEMENTED. The buffered JSON endpoint at <path>/fetch is the only
+	// implemented HTTP route. No session advertises a fetch feature and no frame of these two
+	// types is dispatched; a peer that sends FETCH receives FAIL(Unsupported).
 	Fetch: 0x20,
 	FetchHead: 0xa0,
 	// inbound
@@ -196,7 +208,12 @@ export function decodeResolve(payload: Uint8Array): { rrtype: number; name: stri
 	return { rrtype: new DataView(payload.buffer, payload.byteOffset, payload.byteLength).getUint16(0, true), name: decoder.decode(payload.subarray(2)) };
 }
 
-/** FETCH payload (JSON). The request body, when `body` is true, follows as DATA frames on the same stream, then END. */
+/**
+ * RESERVED for a future streaming HTTP path; NOT IMPLEMENTED. The implemented HTTP route is the
+ * buffered JSON endpoint `POST <path>/fetch`. No session advertises a fetch feature, `server.ts`
+ * has no `case P.Type.Fetch`, and the core uplink client has no Fetch handling. A peer that sends
+ * FETCH 0x20 receives FAIL(Unsupported). These shapes describe that reserved path only.
+ */
 export interface FetchRequest {
 	method: string;
 	url: string;
@@ -215,24 +232,28 @@ export interface FetchHead {
 }
 
 export interface ExposeRequest {
-	/** `tcp`: the gateway binds a TCP port and relays each connection. `http`: the gateway routes requests by Host name. */
+	/** `tcp`: the gateway binds a loopback TCP port. `http`: the gateway routes requests by a Host name it mints. */
 	kind: 'tcp' | 'http';
 	/** The container's own port the traffic goes to. */
 	targetPort: number;
-	/** tcp: the address to bind (default loopback) and the port (0 = any free one). */
+	/**
+	 * Accepted for wire compatibility but IGNORED. The gateway allocates every address, port and label:
+	 * echoing a client-supplied value would let the container choose its own bearer URL or bind a public port.
+	 */
 	bind?: string;
 	port?: number;
-	/** http: the label in front of the gateway's public domain (default `<targetPort>-<session>`). */
 	label?: string;
 }
 
 export interface Exposed {
+	/** Gateway-allocated, never reused, valid only for the session that received it. */
 	id: number;
 	kind: 'tcp' | 'http';
 	targetPort: number;
-	/** The address to reach it at: for tcp the bind address and port; for http the public host name. */
+	/** tcp: '127.0.0.1' with the allocated port. http: the minted `<label>.localhost` host with the gateway's port. */
 	host: string;
 	port: number | null;
+	/** http: the full URL to reach the exposure. tcp: null (clients dial host:port). */
 	url: string | null;
 }
 
@@ -240,5 +261,28 @@ export interface InboundOpen {
 	exposure: number;
 	kind: 'tcp' | 'http';
 	targetPort: number;
+	/** The original browser peer, never an internal bridge address. */
 	peer: { address: string; port: number };
+	/** The exact Host header the request carried; used by the guest to answer Host-routed apps. */
+	host: string;
+	method?: string;
+	path?: string;
 }
+
+/** UNEXPOSE / exposure-id payload: exactly four bytes, u32 LE, nonzero. Returns null for any other shape. */
+export function encodeExposureId(id: number): Uint8Array {
+	if (!Number.isInteger(id) || id <= 0 || id > 0xffffffff) throw new Error(`invalid exposure id ${String(id)}`);
+	const out = new Uint8Array(4);
+	new DataView(out.buffer).setUint32(0, id, true);
+	return out;
+}
+
+export function decodeExposureId(payload: Uint8Array): number | null {
+	if (payload.length !== 4) return null;
+	const id = new DataView(payload.buffer, payload.byteOffset, payload.byteLength).getUint32(0, true);
+	return id === 0 ? null : id;
+}
+
+/** Aliases kept so both ends can name the field by its frame or by its value. */
+export const encodeUnexpose = encodeExposureId;
+export const decodeUnexpose = decodeExposureId;

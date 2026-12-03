@@ -6,7 +6,8 @@
  * which every process evaluates at start-up.
  *
  *   node scripts/build-ca-roots.mjs            writes the file
- *   node scripts/build-ca-roots.mjs --check    exits 1 when it differs, but only on the Node version the file was made with
+ *   node scripts/build-ca-roots.mjs --check    exits 1 when it differs; exits 2 (HELD, never a pass)
+ *                                              when the file was made with a different Node version
  */
 import { readFileSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -28,7 +29,10 @@ if (process.argv.includes('--check')) {
     let have = '';
     try { have = readFileSync(target, 'utf8'); } catch { /* missing */ }
     const made = /from host Node (v[\d.]+)/.exec(have)?.[1];
-    if (made !== undefined && made !== process.version) { console.log(`ca roots were made with Node ${made}; this is ${process.version}: not compared`); process.exit(0); }
+    if (made !== undefined && made !== process.version) {
+        console.log(`HELD ca roots were made with Node ${made}; this is ${process.version}: not compared`);
+        process.exit(2);
+    }
     if (have !== text) { console.error('capabilities/ca-roots.generated.ts is not current: run `node scripts/build-ca-roots.mjs`'); process.exit(1); }
     console.log(`ca roots are current (${pems.length} roots, Node ${process.version})`);
 } else {

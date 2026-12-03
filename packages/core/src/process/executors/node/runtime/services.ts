@@ -1,5 +1,9 @@
 import { Process } from '../../../base';
 import { VirtualNetwork, VirtualSink } from '../../../../network/virtual/hub';
+import type { GatewayFetchConfig } from './capabilities/http';
+
+/** Re-exported so the container can name the capability without importing an area file. */
+export type { GatewayFetchConfig } from './capabilities/http';
 
 /** Container-level services a guest process may use through capabilities. */
 export interface StartProcessRequest {
@@ -27,4 +31,11 @@ export interface RuntimeServices {
      * runaway; 0 leaves it unstoppable. Absent means the default.
      */
     guestBudgetMs?: number;
+    /**
+     * Optional explicit gateway fetch proxy configuration, owned by this container alone. The
+     * http.fetch capability reads it from its own capability context on every call; the bearer token
+     * is never taken from guest env, a URL, the VFS or a module-level cache. A token refresh replaces
+     * this value in place, so a gateway restart needs no page reload.
+     */
+    gatewayFetch?: GatewayFetchConfig | null;
 }

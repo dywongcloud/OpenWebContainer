@@ -3,7 +3,7 @@
  * (optionally) publicly reachable servers through a gateway host. The hub talks to this interface only; GatewayClient (client.ts)
  * is the implementation that speaks owc-gw.v1 to a gateway over one WebSocket.
  */
-import type { Connected } from './protocol';
+import type { Connected, ExposeRequest, Exposed, InboundOpen } from './protocol';
 
 export interface UplinkConfig {
     /** ws:// or wss:// URL of the gateway's WebSocket, path included (for the playground: `ws://localhost:5173/__owc/gateway`). */
@@ -48,7 +48,31 @@ export interface UplinkStream {
     readonly queued: number;
 }
 
+/** An inbound stream already has its peer: the gateway opened it, so CONNECTED is never sent for it. */
+export type UplinkInboundHandlers = Omit<UplinkStreamHandlers, 'onConnected'>;
 
+/** One gateway-opened connection to an exposure. The owner accepts or rejects it in the same turn; an undecided one is rejected. */
+export interface UplinkInbound {
+    /** What the gateway reported about the peer and the request. Its id, host and port are gateway-minted. */
+    readonly open: InboundOpen;
+    /** Accepts once, sends an empty ACCEPT and returns the relay stream; a second call returns the same stream. */
+    accept(handlers: UplinkInboundHandlers): UplinkStream;
+    /** Declines once with CLOSE(Reset); the owner is not told that the stream closed. */
+    reject(): void;
+}
+
+/** The owner of one exposure. `onExposed` fires once per gateway session; `onClose` fires once for the exposure. */
+export interface UplinkExposureHandlers {
+    onInbound(inbound: UplinkInbound): void;
+    onExposed(info: Exposed): void;
+    onClose(error?: UplinkError): void;
+}
+
+/** The capability that owns an exposure's even control stream; its info is the gateway's current answer. */
+export interface UplinkExposure {
+    readonly info: Exposed;
+    unexpose(): Promise<void>;
+}
 
 export interface Uplink {
     /** Opens a TCP connection to `host` (a name the gateway resolves, or an IP literal). Returns at once; the outcome arrives on `handlers`. */
@@ -58,4 +82,8 @@ export interface Uplink {
     /** False while the gateway is known to be unreachable, so callers can fall back to what they did before. */
     available(): boolean;
     close(): void;
+    /** Asks the gateway to expose one container port. Only kind and targetPort are sent; the gateway mints every address, port, label and id. */
+    expose(request: ExposeRequest, handlers: UplinkExposureHandlers): Promise<UplinkExposure>;
+    /** Replaces the session configuration. A byte-equal value is a no-op; null closes the uplink. */
+    reconfigure(config: UplinkConfig | null): void;
 }

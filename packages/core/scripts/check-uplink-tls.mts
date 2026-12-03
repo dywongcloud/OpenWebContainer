@@ -1,6 +1,10 @@
 /*
  * TLS through the uplink: the guest's own TLS engine over a gateway connection to a real Node TLS server (a CA made with openssl).
  * `pnpm check:uplink-tls` in packages/core (exits 1 when a check fails; set OWC_LIVE=1 to add a public host as a canary).
+ *
+ * Every prerequisite that cannot be built is a FAILED check, not a skipped one: a gate that answers 0 without running
+ * lets the `&&` chain in package.json report success for a suite that never executed. Set OWC_ALLOW_TLS_SKIP=1 to
+ * turn a missing openssl into a held (explicitly named, still failing) prerequisite instead of a silent pass.
  */
 import http from 'node:http';
 import net from 'node:net';
@@ -36,8 +40,14 @@ try {
     openssl('req', '-new', '-key', 'leaf.key', '-config', 'leaf.cnf', '-out', 'leaf.csr');
     openssl('x509', '-req', '-in', 'leaf.csr', '-CA', 'ca.pem', '-CAkey', 'ca.key', '-CAcreateserial', '-days', '30', '-sha256', '-extfile', 'leaf.ext', '-out', 'leaf.pem');
 } catch (error) {
-    console.log('SKIP openssl could not make the test certificates: ' + (error as Error).message.split('\n')[0]);
-    process.exit(0);
+    /* The fixture is a prerequisite, not an optional section: without it none of the checks below can run. */
+    check('openssl can make the TLS check fixture', false, (error as Error).message.split('\n')[0]);
+    if (process.env.OWC_ALLOW_TLS_SKIP === '1') {
+        console.log(`HELD tls-over-uplink: openssl unavailable (${(error as Error).message.split('\n')[0]}); the suite did NOT pass`);
+        process.exit(2);
+    }
+    console.log(`\n1 check(s) failed: openssl can make the TLS check fixture`);
+    process.exit(1);
 }
 const ca = readFileSync(file('ca.pem'), 'utf8');
 const key = readFileSync(file('leaf.key'), 'utf8');

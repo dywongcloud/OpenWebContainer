@@ -23,4 +23,6 @@ server.on('upgrade', (req, socket, head) => { if (!gateway.handleUpgrade(req, so
 
 Safe by default: public addresses only (cloud metadata, multicast, reserved and link-local are never reachable, nor are the gateway host's own addresses unless a rule opens them), only peers on this machine, loopback Host names only, the page's own origin only, a token only that origin is given. Open more with `policy.allow` / `OWC_GATEWAY_ALLOW*` and `access.allowedHosts` / `allowedOrigins`. Do not expose it beyond loopback without authentication in front of it (`--allow-remote`, and `--shared` for a gateway several people use).
 
+`src/protocol.ts:54-55,211-232` declares `FETCH 0x20` / `FETCH_HEAD 0xa0` and the `FetchRequest` / `FetchHead` shapes, but the FETCH/FETCH_HEAD wire frames are RESERVED for a future streaming path and are NOT implemented: `src/server.ts` has no `case P.Type.Fetch` and refuses an authenticated FETCH frame as Unsupported, WELCOME features are `['tcp','dns','inbound']`, and `packages/core/src/network/uplink/client.ts` has no Fetch handling. The buffered JSON `POST /__owc/gateway/fetch` endpoint is unary only.
+
 `pnpm check:gateway` runs the policy, access and wire-protocol checks (no network needed).
