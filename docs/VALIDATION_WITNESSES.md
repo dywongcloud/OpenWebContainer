@@ -33,7 +33,16 @@ With `OWC_LIVE=1`, the same run printed `check-uplink-tls exit=0 pass=10 (floor 
 127 made `check-uplink-tls` print `CHECK FAIL openssl can make the TLS check fixture`, exit 1,
 and the gate exit 1 with `FAIL check-uplink-tls exit=1 pass=0 (floor 9) fail=1 held=0`.
 
-## W2 — real Chrome on :5173 (the rebuilt fixed bundle)
+## W2 — real Chrome on :5173 (the fixed tree, before the workspace-link correction)
+
+The W2 and W8 runs below used the published playground/API sources but an OLDER core worker
+bundle: two absolute workspace links under `apps/playground/node_modules` and
+`packages/api/node_modules` still pointed at the pre-swarm `impl` checkout. An adversarial
+refuter found this after publication. The published source bytes were NOT changed (W8's 51-file
+blob comparison passed), but the browser worker lacked `CONTROL_TIMEOUT_MS`,
+`MAX_FETCH_BODY_BYTES`, `inboundHigh`, `openingGeneration` and `reconnectSeq` and still carried
+`inboundIds`. W9 and W10 are the re-runs on the corrected, published bundle; they are the
+browser witnesses to cite. Nothing here is a claim about a clean published build.
 
 ```
 GATEWAY_BADGE True
@@ -77,8 +86,11 @@ A separate browser token-rotation run is PARTIAL, not a witness of a page surviv
 restart: it printed `NO_RELOAD_MARKER T3_NO_RELOAD_MARKER`,
 `INFO_AFTER_RESTART True` and `GATEWAY_BADGE_AFTER_RESTART True`, but the subsequent
 `tcp-after-rotated-token` step returned no `TCP_OK`/`TCP_FAIL` within its 180 s bound, and a
-later probe of that tab found `marker: null` (the Vite HMR reload had replaced the page). No
-browser page reload after a gateway restart is claimed; the full-container T3 evidence is W3.
+later probe of that tab found `marker: null`. Restarting the Vite process that hosts the
+published `owcGateway` plugin always replaces the page: Vite injects `/@vite/client` even with
+`server.hmr: false`, and that client reloads on "server connection lost". Two further bounded
+runs confirmed this (`MARKER_AT_END None`, no post-restart query). W10 is the route that DOES
+hold: restart only the standalone gateway process.
 
 ## W3 — `tsx scripts/check-container-bridge.mts` (Node-hosted container)
 
@@ -111,8 +123,65 @@ one `function settleIO(` and carries `CONTROL_TIMEOUT_MS`, `MAX_FETCH_BODY_BYTES
 
 W6 is the shadowed-openssl mutation in W1. W7 is a grep over the docs for present-tense
 streaming claims, `five measured`, forced `OWC_LIVE` and phantom `FETCH` claims; the corrected
-files are in this commit. W8 is a byte comparison of every published blob against this tree,
-performed immediately after the single commit was created.
+files are in this commit. W8 is a byte comparison of the 51 blobs of the feature commit
+`eac404a928bb` against the tested tree, performed immediately after that commit was created;
+the `closes/*.txt` commits that follow it add only gm row-close records.
+
+## W9 — the corrected published bundle, full real-Chrome witness
+
+An adversarial refuter found the two stale workspace links described in W2. Both were repointed
+at the published `final` packages, Vite was restarted with `--force`, and `require.resolve` of
+`@open-web-container/core/worker-code` from `packages/api` returned
+`final/packages/core/dist/worker-code.cjs` (14,185,719 bytes, with `CONTROL_TIMEOUT_MS=2`,
+`MAX_FETCH_BODY_BYTES=2`, `inboundHigh=7`, `reconnectSeq=4`, `inboundIds=0`). Vite's `/@fs/`
+response for that module carried the same markers. The full witness was then re-run on the
+published Vite config:
+
+```
+GATEWAY_BADGE True
+ROOTS 145
+PG_OK [{"two":2,"n":4}]
+REDIS_OK from-chrome
+DENIED EACCES connect EACCES 10.1.2.3:5432 (10.1.2.3 is a private address and no allow rule covers 10.1.2.3:5432)
+TLS_OK true TLSv1.3
+REST_OK 200 REST_GATEWAY_OK
+BROWSER_ROUTE_FAIL ENOTFOUND fetch failed
+GUEST_SERVER True
+EXPOSURE_HREFS ["http://g7pr7yq55ntr6yc2.localhost:5173/"]
+HOST_TO_EXPOSURE status= 200 body= EXPOSED_FROM_GUEST host= g7pr7yq55ntr6yc2.localhost:5173
+EXPOSURE_HOST_CONTROL_INFO status= 421 body=
+DONE
+```
+
+## W10 — gateway-only restart (bounded, harness-only page origin)
+
+`owc-gateway` can run as its OWN process instead of a Vite plugin. A harness-only Vite config
+(not part of the published tree) disabled HMR, removed the plugin and proxied
+`/__owc/gateway` to a standalone CLI gateway on `127.0.0.1:8877`. Only that gateway process
+was killed and restarted; Vite's pid stayed `41924`. The two RESP PING commands carry distinct
+markers, so the second `AFTER_PONG` cannot be a replay of the first:
+
+```
+MARKER_SET T3_FINAL_MARKER BADGE True
+BEFORE_PONG +PONG
+GATEWAY_OLD_PID 91490 VITE_PID_UNCHANGED 41924
+GATEWAY_NEW_PID 54352
+INFO_AFTER True TOKEN_ROTATED True
+NO_RELOAD_MARKER T3_FINAL_MARKER BADGE_AFTER True
+AFTER_PONG +PONG
+MARKER_AT_END T3_FINAL_MARKER
+DONE
+```
+
+`TOKEN_ROTATED` compares two 12-hex SHA-256 digests of the `/info` token; no raw token value is
+printed, logged or persisted by the driver. The Vite `/@fs/` check above confirms this run used
+the corrected published worker bundle. Ceilings: this is NOT a stock published Vite config, NOT
+a restart of the published `owcGateway` plugin, NOT a production build, and NOT a claim that
+no token exists in runtime memory. `BADGE` is the driver's substring check for `gateway on` in
+the page header, not a printed header. `VITE_PID_UNCHANGED` is a single pid-file read. An
+adversarial panel (`wf_01cf7c46-066`, 3 refuters + judge) returned 1 refuted / 2 not refuted on
+the earlier mixed-bundle run and kept only this bounded claim; the refuted scope (stale worker
+bundle) was then fixed and re-witnessed as W9/W10.
 
 ## Swarm runs (in-repo record)
 
@@ -133,8 +202,10 @@ Two adversarial verification swarms plus the recursive implementation/research p
 A hidden or throttled browser tab, two concurrent browser tabs sharing one gateway, a
 production `vite build`, a browser-driven WebSocket `101` upgrade, a raw-TCP bridge port in a
 browser, streaming request or response bodies (the `FETCH`/`FETCH_HEAD` frames are RESERVED
-and NOT IMPLEMENTED; the buffered endpoint is unary), a browser page surviving a gateway
-restart without a reload, TLS 1.2, UDP, a driver other than `pg`/`ioredis`, the QuickJS ALS
-invariant (Next 16 dev/prerender), Fast Refresh `/_next/hmr`, the dev `Date.now()` prerender
-error, `next build` with Tailwind pieces, and the >=95% corpus gate. See
+and NOT IMPLEMENTED; the buffered endpoint is unary), a restart of the published Vite-plugin
+gateway that keeps the same page (Vite's dev client reloads it; only the standalone CLI route in
+W10 kept a page), a browser page with no token anywhere in runtime memory, TLS 1.2, UDP, a driver
+other than `pg`/`ioredis`, the QuickJS ALS invariant (Next 16 dev/prerender), Fast Refresh
+`/_next/hmr`, the dev `Date.now()` prerender error, `next build` with Tailwind pieces, and the
+>=95% corpus gate. See
 [known-limitations.md](known-limitations.md).

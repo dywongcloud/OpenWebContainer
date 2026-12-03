@@ -3,17 +3,22 @@
 One line per changed file: `file | row | witness`. Literal outputs of every witness named below are
 recorded in `docs/VALIDATION_WITNESSES.md`; `AGENTS.md` and `docs/workflows.md` carry the swarm record.
 The witnesses are the checks in `packages/core/scripts/` and `packages/gateway/scripts/`; this ledger
-names them, it is not itself a check. W3 is a Node-hosted container with no page at all, so it witnesses
-`configureGateway()` reconnecting the same container, not a browser page reload.
+names them, it is not itself a check. W3 is a Node-hosted container with no page at all, so it
+witnesses `configureGateway()` reconnecting the same container. W10 is a bounded browser
+no-reload witness for a gateway-ONLY restart: its page origin is a harness-only Vite config and
+it does NOT cover restarting the published Vite plugin. W2's browser runs used a stale worker
+bundle through two wrong workspace links; W9 is the corrected-bundle re-run to cite.
 
 Witnesses: W1 `node scripts/check-uplink-gate.mjs` (14 suites, default and OWC_LIVE=1);
-W2 real Chrome on :5173 (PG_OK, REDIS_OK, DENIED, TLS_OK, REST_OK, EXPOSE :3000, host-side 200, /info 421);
+W2 real Chrome on :5173 (PG_OK, REDIS_OK, DENIED, TLS_OK, REST_OK, EXPOSE :3000, host-side 200, /info 421; pre-link-correction bundle);
 W3 `check-container-bridge.mts` (container.expose + gateway restart with a new token in a Node-hosted container);
 W4 `tsc --noEmit` for gateway, core, api, playground app and playground node;
 W5 two-step `BUILD_TARGET=worker tsup` then `tsup`, `settleIO=1`, generated-file checks current;
 W6 shadowed-openssl mutation (check-uplink-tls exits 1, gate exits 1);
 W7 docs grep for streaming, "five measured", OWC_LIVE and phantom FETCH claims;
-W8 byte-compare every published blob against this tree.
+W8 byte-compare the 51 feature-commit blobs against this tree;
+W9 corrected-bundle full real-Chrome re-run after both workspace links were repointed;
+W10 gateway-only restart with distinct BEFORE_PONG/AFTER_PONG markers on the corrected bundle.
 
 ## Changed files
 
