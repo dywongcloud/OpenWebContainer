@@ -634,6 +634,7 @@ BF['tls'] = function () {
       this._tls = ENGINE.createEngine({
         role: 'client',
         cap: callCap,
+        capBytes: typeof host.capBytesOut === 'function' ? callCapBytesResult : undefined,
         serverName: servername && !ENGINE.isIP(servername) ? servername : null,
         hostname: null,
         anchors: ctx.anchors,
@@ -1066,6 +1067,7 @@ BF['tls'] = function () {
       this._tls = ENGINE.createEngine({
         role: 'server',
         cap: callCap,
+        capBytes: typeof host.capBytesOut === 'function' ? callCapBytesResult : undefined,
         /* Node calls ALPNCallback({ servername, protocols }) and expects one of the protocols or undefined */
         alpnCallback: alpnCallback ? function (serverName, protocols) {
           return alpnCallback.call(socket, { servername: serverName === null || serverName === undefined ? false : serverName, protocols: protocols });

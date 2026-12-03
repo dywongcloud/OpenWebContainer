@@ -6,7 +6,7 @@ import { chacha20poly1305 } from '@noble/ciphers/chacha';
 import { sha256 } from '@noble/hashes/sha256';
 import { sha384, sha512 } from '@noble/hashes/sha512';
 import { bytesToBase64 } from '../../../../../network/virtual/host-http';
-import { CapabilityHandler } from './types';
+import { BytesCapabilityHandler, CapabilityHandler, MAX_BYTES_OUT_PAYLOAD } from './types';
 
 /*
  * Host side of the guest TLS 1.3 engine's cryptography. Each capability is one synchronous call
@@ -522,5 +522,59 @@ export const TLS_CRYPTO_CAPABILITIES: Record<string, CapabilityHandler> = {
             throw tlsError('ERR_TLS_INVALID_ARG', 'bytes must be an integer in [0, 65536]');
         }
         return { data: bytesToBase64(randomBytes(count)) };
+    },
+};
+
+/**
+ * AEAD over the binary channel in both directions. The small inputs (algorithm, key, nonce, AAD)
+ * stay in JSON because they are tens of bytes; the record body -- up to 16 KiB -- travels as an
+ * ArrayBuffer and the answer comes back as one, so neither end runs a base64 codec or JSON over it.
+ * These are separate operation names from `tls.aead.seal`/`tls.aead.open`: the QUIC guest bundle
+ * and anything else that still uses the base64 shape keep working unchanged.
+ */
+const MAX_RECORD_BYTES = MAX_BYTES_OUT_PAYLOAD;
+/** A TLS 1.3 record's AAD is its 5-byte header. Bound it before decodeBase64 allocates. */
+const MAX_AAD_BYTES = 256;
+
+/** The fixed-size, shared validation every binary AEAD call performs before touching the cipher. */
+function aeadParameters(args: unknown, bytes: Uint8Array): {
+    algorithm: AeadAlgorithm; key: Uint8Array; nonce: Uint8Array; aad: Uint8Array; body: Uint8Array;
+} {
+    if (bytes.length > MAX_RECORD_BYTES) throw tlsError('ERR_TLS_INVALID_ARG', 'record exceeds the size limit');
+    const name = argOf(args, 'alg');
+    const algorithm = typeof name === 'string' && Object.prototype.hasOwnProperty.call(AEAD_ALGORITHMS, name)
+        ? AEAD_ALGORITHMS[name] : undefined;
+    if (algorithm === undefined) throw tlsError('ERR_TLS_INVALID_ARG', 'unknown AEAD algorithm');
+    const aadValue = argOf(args, 'aad');
+    if (typeof aadValue !== 'string' || aadValue.length > 4 * Math.ceil(MAX_AAD_BYTES / 3)) {
+        throw tlsError('ERR_TLS_INVALID_ARG', 'aad exceeds the size limit');
+    }
+    const aad = decodeBase64(aadValue, 'aad');
+    if (aad.length > MAX_AAD_BYTES) throw tlsError('ERR_TLS_INVALID_ARG', 'aad exceeds the size limit');
+    return {
+        algorithm,
+        key: bytesOfLength(argOf(args, 'key'), 'key', algorithm.keyBytes),
+        nonce: bytesOfLength(argOf(args, 'nonce'), 'nonce', AEAD_NONCE_BYTES),
+        aad,
+        body: bytes
+    };
+}
+
+export const TLS_AEAD_BYTES_CAPABILITIES: Record<string, BytesCapabilityHandler> = {
+    /** Args {alg, key, nonce, aad}; payload is plaintext bytes; answer is ciphertext with its tag. */
+    'tls.aead.sealBytes': (args, _context, bytes) => {
+        const { algorithm, key, nonce, aad, body } = aeadParameters(args, bytes);
+        return algorithm.seal(key, nonce, aad, body);
+    },
+
+    /** Args {alg, key, nonce, aad}; payload is ciphertext bytes; answer is plaintext bytes. */
+    'tls.aead.openBytes': (args, _context, bytes) => {
+        const { algorithm, key, nonce, aad, body } = aeadParameters(args, bytes);
+        if (body.length < AEAD_TAG_BYTES) throw tlsError('ERR_TLS_BAD_RECORD_MAC', 'record is shorter than its tag');
+        try {
+            return algorithm.open(key, nonce, aad, body);
+        } catch {
+            throw tlsError('ERR_TLS_BAD_RECORD_MAC', 'record failed authentication');
+        }
     },
 };

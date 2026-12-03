@@ -46,3 +46,25 @@ export type CapabilityHandler = (args: any, context: CapabilityContext, bytes?: 
 export type CapabilityEnvelope =
     | { ok: true; value: unknown }
     | { ok: false; code: string; message: string; errno?: number; syscall?: string; props?: Record<string, unknown> };
+
+/**
+ * A capability whose payload AND answer are bytes. Only {@link BYTES_OUT_CAPABILITIES} handlers are
+ * reachable through it, so a guest cannot ask an ordinary capability for an ArrayBuffer. The payload
+ * arrives as a Uint8Array; the handler returns the answer as one and never throws into the guest.
+ */
+export type BytesCapabilityHandler = (args: any, context: CapabilityContext, bytes: Uint8Array) => Uint8Array;
+
+/**
+ * Hard bound on a binary-answer capability payload, enforced by the bridge BEFORE it copies the
+ * guest ArrayBuffer into the host heap. The AEAD handler repeats it as defence in depth. TLS 1.3
+ * records are at most 2^14 + 256 bytes, so this leaves generous headroom.
+ */
+export const MAX_BYTES_OUT_PAYLOAD = 65536;
+
+/** Bound on the JSON metadata of a binary-answer capability, checked before JSON.parse. */
+export const MAX_BYTES_OUT_ARGS = 4096;
+
+/** Success is an ArrayBuffer in the guest; failure is the ordinary JSON error envelope. */
+export type BytesCapabilityEnvelope =
+    | { ok: true; bytes: Uint8Array }
+    | { ok: false; code: string; message: string; errno?: number; syscall?: string; props?: Record<string, unknown> };

@@ -10,7 +10,7 @@ import { installHostBridge } from './runtime/host-bridge';
 import { NodeResolver, dirnameOf, isPathSpecifier, joinPaths, normalizeAbsolute, percentDecode, readFileUrl, urlSchemeOf, urlSuffixOf, withoutUrlSuffix } from './runtime/resolver';
 import { RuntimeServices } from './runtime/services';
 import { CapabilityContext, CapabilityEnvelope } from './runtime/capabilities/types';
-import { errorEnvelope, invokeAsync, invokeSync, invokeSyncBytes, invokeSyncMaybe } from './runtime/capabilities/dispatch';
+import { errorEnvelope, invokeAsync, invokeSync, invokeSyncBytes, invokeSyncBytesOut, invokeSyncMaybe } from './runtime/capabilities/dispatch';
 import type { MaybeAsync } from './runtime/capabilities/dispatch';
 import { CAPABILITIES } from './runtime/capabilities/index';
 import { bindVmRuntime, armVmBudget, cancelVmRuntime, takeVmInterruption, unbindVmRuntime, yieldVmSlice } from './runtime/capabilities/vm';
@@ -2870,6 +2870,9 @@ export class NodeProcess extends Process {
             /* Bytes ride along for the payload-heavy calls -- a file write, a socket send -- and none
                of those has host work of its own to wait for, so this route stays a synchronous one. */
             capabilityBytes: (op, argsJson, bytes) => invokeSyncBytes(op, argsJson, bytes, this.capabilityContext),
+            /* Only the binary AEAD capabilities use this route: the record body goes out as bytes and
+               the ciphertext comes back as bytes, with no base64 codec at either end. */
+            capabilityBytesOut: (op, argsJson, bytes) => invokeSyncBytesOut(op, argsJson, bytes, this.capabilityContext),
             startOperation: (op, argsJson, opId) => this.startOperation(op, argsJson, opId),
             holdRef: (delta) => this.holdRef(delta),
             onTeardown: (dispose) => this.guestTeardown.push(dispose),

@@ -5,7 +5,9 @@
  * the guest except the capability function each engine is given (callCap in the guest). All
  * cryptography is host-side (capabilities/tls-crypto.ts and capabilities/crypto.ts):
  *   tls.random, tls.x25519.keypair/shared, tls.p256.keypair/shared, tls.ecdsa.sign/verify,
- *   tls.rsa.sign/verify, tls.aead.seal/open, crypto.digest, crypto.hmac.
+ *   tls.rsa.sign/verify, crypto.digest, crypto.hmac, and the binary-answer channel
+ *   tls.aead.sealBytes/openBytes (capBytes in createEngine). The base64 tls.aead.seal/open ops
+ *   remain for callers that have no binary helper, including the QUIC guest bundle.
  *
  * Contents: bytes, base64, HKDF and HKDF-Expand-Label, a DER reader, PEM, X.509, PKCS#1/PKCS#8/
  * SEC1 private keys, certificate chain verification that reproduces OpenSSL 3 as Node uses it
@@ -337,7 +339,8 @@ function fitDigest(digest, size) {
   return out;
 }
 
-function makeCrypto(cap) {
+function makeCrypto(cap, capBytes) {
+  var binary = typeof capBytes === 'function';
   var keyErr = function () {
     return sslErr(47, 'bad key share');
   };
@@ -377,11 +380,19 @@ function makeCrypto(cap) {
       return b64dec(cap('crypto.hmac', { algorithm: alg, key: b64enc(key), data: b64enc(data) }));
     },
     aeadSeal: function (alg, key, nonce, aad, plain) {
+      /* A 16 KiB record body crosses as an ArrayBuffer, and the ciphertext comes back as one: no
+         base64 encode in this guest, no JSON string of the body, no base64 decode on the host. */
+      if (binary) return capBytes('tls.aead.sealBytes', {
+        alg: alg, key: b64enc(key), nonce: b64enc(nonce), aad: b64enc(aad)
+      }, plain);
       return b64dec(cap('tls.aead.seal', {
         alg: alg, key: b64enc(key), nonce: b64enc(nonce), aad: b64enc(aad), plaintext: b64enc(plain)
       }).ciphertext);
     },
     aeadOpen: function (alg, key, nonce, aad, ct) {
+      if (binary) return capBytes('tls.aead.openBytes', {
+        alg: alg, key: b64enc(key), nonce: b64enc(nonce), aad: b64enc(aad)
+      }, ct);
       return b64dec(cap('tls.aead.open', {
         alg: alg, key: b64enc(key), nonce: b64enc(nonce), aad: b64enc(aad), ciphertext: b64enc(ct)
       }).plaintext);
@@ -1798,7 +1809,7 @@ function Engine(o) {
   if (typeof o.cap !== 'function') throw errWithCode('ERR_INVALID_ARG_TYPE', 'a capability function is required');
   this.role = o.role === 'server' ? 'server' : 'client';
   this.quic = o.quic === true;
-  this.c = makeCrypto(o.cap);
+  this.c = makeCrypto(o.cap, o.capBytes);
   this.rng = typeof o.random === 'function' ? o.random : null;
   this.hooks = o.testHooks || {};
   this.keyPairSource = o.keyPairs || null;

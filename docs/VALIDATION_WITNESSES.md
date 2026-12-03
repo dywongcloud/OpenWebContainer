@@ -1,13 +1,19 @@
 # Validation witnesses
 
-Literal outputs read from the single fixed revision that was published. No token, credential,
-environment value or personal detail appears here. These are per-run logs, not a claim that a
-check exists: the suites themselves are in `packages/core/scripts/` and
-`packages/gateway/scripts/`, and their floors are in `scripts/check-uplink-gate.mjs`.
+W1, W11 and W12 quote WHOLE lines verbatim from the named `verify/*.log` files. W2, W3, W9 and
+W10 are ABRIDGED composites of earlier-session browser/driver logs: timestamps, gateway-minted
+URLs and host suffixes are shortened for readability, and `...` marks an elision. They are
+per-run summaries, not literal transcripts. No token, credential, environment value or personal
+detail appears here. Some runs predate the final published revision; each section says which tree
+it came from. The final revision's own gate, typechecks, A/B, hardening checks and browser
+re-witness are recorded in W1 and W11/W12. The suites themselves are in
+`packages/core/scripts/` and `packages/gateway/scripts/`; their floors are in
+`scripts/check-uplink-gate.mjs`.
 
-## W1 — `node scripts/check-uplink-gate.mjs` (packages/core, 14 suites)
+## W1 — `node scripts/check-uplink-gate.mjs` (packages/core, 17 suites)
 
-Default (offline):
+Verbatim, complete stdout of one default (offline) run, `verify/tls-final-gate.log`. The `OWC_LIVE=1`
+and shadowed-openssl paragraphs below name their own runs. Default (offline):
 
 ```
 PASS uplink-protocol exit=0
@@ -24,14 +30,33 @@ PASS check-uplink-fixes exit=0 pass=17 (floor 17) fail=0 held=0
 PASS check-container-bridge exit=0 pass=7 (floor 7) fail=0 held=0
 PASS check-gateway-fetch-bounds exit=0 pass=6 (floor 6) fail=0 held=0
 PASS check-uplink-tls exit=0 pass=9 (floor 9) fail=0 held=0
-uplink gate: 14 suites, 0 failed, 0 held
+PASS check-tls-throughput exit=0 pass=15 (floor 15) fail=0 held=0
+PASS check-tls-bridge-bound exit=0 pass=2 (floor 2) fail=0 held=0
+PASS check-tls-fallback exit=0 pass=3 (floor 3) fail=0 held=0
+uplink gate: 17 suites, 0 failed, 0 held
 all uplink checks ran and passed
 ```
 
-With `OWC_LIVE=1`, the same run printed `check-uplink-tls exit=0 pass=10 (floor 10)` and
-`uplink gate: 14 suites, 0 failed, 0 held`. A `PATH` prefixed with a fake `openssl` that exits
-127 made `check-uplink-tls` print `CHECK FAIL openssl can make the TLS check fixture`, exit 1,
-and the gate exit 1 with `FAIL check-uplink-tls exit=1 pass=0 (floor 9) fail=1 held=0`.
+With `OWC_LIVE=1` the gate is green: `check-uplink-tls` passes 10 checks against floor 10
+and the gate reports 17 suites with 0 failed, 0 held. Verbatim, whole lines from
+`verify/tls-final-gate-live.log`:
+
+```
+PASS check-uplink-tls exit=0 pass=10 (floor 10) fail=0 held=0
+uplink gate: 17 suites, 0 failed, 0 held
+```
+
+A `PATH` prefixed with a fake `openssl` that exits 127 makes `check-uplink-tls` print
+`CHECK FAIL openssl can make the TLS check fixture` and the gate fail. Verbatim, whole lines
+from `verify/tls-final-gate-shadowed.log`:
+
+```
+FAIL check-uplink-tls exit=1 pass=0 (floor 9) fail=1 held=0
+FAIL check-tls-throughput exit=1 pass=14 (floor 15) fail=0 held=0
+uplink gate: 17 suites, 2 failed, 0 held
+```
+
+A missing prerequisite is still a failing suite, never a silent pass.
 
 ## W2 — real Chrome on :5173 (the fixed tree, before the workspace-link correction)
 
@@ -183,6 +208,166 @@ adversarial panel (`wf_01cf7c46-066`, 3 refuters + judge) returned 1 refuted / 2
 the earlier mixed-bundle run and kept only this bounded claim; the refuted scope (stale worker
 bundle) was then fixed and re-witnessed as W9/W10.
 
+## W11 — TLS record crypto throughput (binary AEAD channel)
+
+The old path sent each 16 KiB record across the capability boundary as canonical base64 in JSON, in
+both directions: guest `b64enc(plaintext)` -> host `decodeBase64` -> noble AES-GCM -> host
+`bytesToBase64` -> guest `b64dec`. `tls.aead.sealBytes`/`tls.aead.openBytes` carry the record body
+as an `ArrayBuffer` and return one, so only the algorithm, key, nonce and AAD (tens of bytes) stay
+in JSON. `docs/external-databases.md` had recorded about 1 MB/s for bulk TLS.
+
+Verbatim, complete stdout of ONE offline run of `check-tls-throughput.mts`
+(`verify/tls-final-portable-run.log`, 15 checks, floor 15). Absolute times differ between runs
+with machine load, so no value below is a floor or a peak:
+
+```
+CHECK PASS the binary AEAD ops are reachable only through the binary registry
+CHECK PASS binary seal answers raw bytes -- {"ok":true,"bytes":{"0":249,"1":109,"2":43,"3":245,"4":31,"5":148,"6":61,"7":55,"8":125,"9
+CHECK PASS binary and base64 seal produce the identical ciphertext -- legacy=16400 binary=16400
+CHECK PASS binary open returns the exact plaintext
+CHECK PASS a corrupted tag is refused with the TLS error code
+CHECK PASS a shorter-than-tag record is refused
+CHECK PASS an oversize record is refused before the cipher runs
+CHECK PASS a wrong-length key is refused
+CHECK PASS an ordinary capability cannot be reached through the bytes channel
+CHECK PASS a prototype-key operation name is refused -- {"ok":false,"code":"ERR_UNKNOWN_CAPABILITY","message":"unknown binary capability"}
+CHECK PASS an oversize AAD is refused before decodeBase64 allocates -- {"ok":false,"code":"ERR_TLS_INVALID_ARG","message":"aad exceeds the size limit"}
+CHECK PASS a normal 5-byte AAD still seals
+BOUNDARY base64=222.2 ms binary=53.0 ms N=200 RATIO=4.188
+CHECK PASS the boundary ratio is at least 1.5x in the same process -- base64=222.2 ms binary=53.0 ms ratio=4.188
+CHECK PASS both boundary paths produce the identical ciphertext
+RUN binary-aead BULK 4194304 bytes in 566 ms, waited 15 hash 890d2e20d123b9ec
+CHECK PASS binary-aead: 4 MiB round trip completes with the same hash and byte count -- ms=566 hash=890d2e20d123b9ec want=890d2e20d123b9ec received=4194304 total=4194304
+
+all checks passed
+```
+
+Verbatim, complete stdout of `check-tls-bridge-bound.mts`
+(`verify/tls-final-bridge-bound.log`, 2 checks, floor 2):
+
+```
+CHECK PASS the bridge refuses an oversize binary payload before copying it -- code=ERR_TLS_INVALID_ARG capabilityReached=0
+CHECK PASS the bridge refuses oversize JSON metadata before parsing it -- code=ERR_TLS_INVALID_ARG
+```
+
+Verbatim, complete stdout of `check-tls-fallback.mts`
+(`verify/tls-final-fallback.log`, 3 checks, floor 3):
+
+```
+CHECK PASS a host without capBytesOut falls back to the base64 capability -- bytes=16400
+CHECK PASS a host with capBytesOut uses the ArrayBuffer path -- calls=1
+CHECK PASS codec and spine snippets contain no backtick or template interpolation
+```
+
+End-to-end A/B, both source trees imported into ONE Node process against the SAME TLS echo server
+and gateway, alternating order so a warming machine cannot favour one side. Verbatim `RUN`/`MEDIAN`
+lines from `verify/tls-final-ab.log` (19 checks with `OWC_TLS_BASELINE_TREE`):
+
+```
+RUN published BULK 4194304 bytes in 8716 ms, waited 15 hash 890d2e20d123b9ec
+RUN binary-aead BULK 4194304 bytes in 882 ms, waited 15 hash 890d2e20d123b9ec
+RUN binary-aead BULK 4194304 bytes in 777 ms, waited 15 hash 890d2e20d123b9ec
+RUN published BULK 4194304 bytes in 7498 ms, waited 15 hash 890d2e20d123b9ec
+MEDIAN published=8107 ms binary-aead=829.5 ms RATIO=9.773
+```
+
+Five A/B runs gave 10.887x, 12.599x, 13.006x, 10.437x and, on the final hardened tree, 9.773x
+(`MEDIAN published=8107 ms binary-aead=829.5 ms`). All five had the same SHA-256
+`890d2e20d123b9ec`. Absolute times move with machine load (the published side ranged from
+5027 ms to 8107 ms), so the ratio moves with it: no single ratio is claimed as a peak.
+`check-uplink-tls.mts`'s 6 MiB round trip went from 8307 ms on the published tree to 624 ms with
+`OWC_LIVE=1` on the fixed tree, with the same SHA-256. Ceilings: these are within-run ratios on a
+loaded machine (load average 80 during the baseline), not peak throughput, not a latency claim,
+and not a browser witness.
+
+An adversarial panel (`wf_0dd8235d-caf`, 3 refuters + judge) returned 2 REFUTED / 1 not
+refuted and KILLED the frozen dry-run revision (which was never published). One refuted lens was
+security, with four concrete gaps; the other was witness transcription (an abridged W11 line, a
+stale count, two W12 overreads). All are fixed and witnessed before publication: the bridge bounds the payload
+BEFORE copying the guest ArrayBuffer into the host heap (`MAX_BYTES_OUT_PAYLOAD`,
+`check-tls-bridge-bound.mts`); AAD is bounded before `decodeBase64` allocates; the binary registry
+uses `hasOwnProperty`, so a prototype-key op is refused; the guest falls back to the base64
+capability when an older host bridge lacks `capBytesOut` (`check-tls-fallback.mts` runs the real
+codec and spine snippets against both host shapes); the JSON metadata is bounded before
+`JSON.parse`; and the binary path's refusal messages are fixed text rather than echoes of
+guest-controlled names or operation strings. A second confirming panel (`wf_3ffd4037-4ea`) was stopped after one refuter returned REFUTED:
+W11's fenced block mixed truncated lines from three suites and two runs while calling them
+verbatim, the W1/W6 shadowed-gate literal used an earlier revision's floor, and the ledger quoted
+a stale AGENTS.md byte count. Every quoted block in W1/W11/W12 is now whole lines verbatim from a
+named log, the stale literals are corrected, and the AGENTS.md audit note says 29942 bytes. The
+tree was edited during that panel, so its verdict is not a judgement of this final revision. The QUIC guest bundle still uses the base64 `tls.aead.seal`/`open` ops and is NOT sped
+up. TLS 1.2 is still refused; `OWC_LIVE=1` printed
+`live registry.npmjs.org error ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION`. No claim about a green Next.js
+dev/build follows from this.
+
+## W12 — real Chrome on :5173 (the rebuilt worker bundle)
+
+`:5173` served `packages/core/dist/worker-code.js`. Four real-Chrome sweeps are quoted below,
+each from its own named `verify/*-rows.log`. No bundle-marker count is claimed for the
+intermediate sweeps: the source was edited and rebuilt between them. The FINAL served bundle was
+checked with a `/@fs/` fetch and had `capBytesOut` (`7`), `tls.aead.sealBytes` (`3`),
+`typeof host.capBytesOut` (`3`), `MAX_BYTES_OUT_ARGS` (`2`) and exactly one
+`function settleIO(`; the published tree's control bundle had zero binary markers. The playground
+was restarted `--force` with the gateway on and a TLS 1.3 echo server on
+`host.docker.internal:5592`; every run used the same command and the same fixture. The browser
+driver joins xterm rows onto one `FULL_TERM` line with ` | ` in the original
+`verify/tls-browser-*.log` files; the `*-rows.log` files extract those rows one per line (the
+flattened logs remain).
+Verbatim, whole lines from `verify/tls-browser-sizes-rows.log` (the rebuilt bundle):
+
+```
+ZZSIZE 65536 in 70 ms hash 510b126e1d4ced49
+ZZSIZE 262144 in 84 ms hash fc605e6085911250
+ZZSIZE 1048574 in 243 ms hash d4b2d87a63f8d35b
+ZZALLDONE
+```
+
+Verbatim, whole lines from `verify/tls-browser-sizes-baseline-rows.log` (the published tree):
+
+```
+ZZSIZE 65536 in 110 ms hash 510b126e1d4ced49
+ZZSIZE 262144 in 285 ms hash fc605e6085911250
+ZZSIZE 1048574 in 1072 ms hash d4b2d87a63f8d35b
+ZZALLDONE
+```
+
+Same hashes on both trees; 1 MiB round trip 1072 -> 243 ms (4.4x) in real Chrome. Verbatim, whole lines from `verify/tls-browser-sizes-hardened-rows.log` (after the first hardening
+pass):
+
+```
+ZZSIZE 65536 in 187 ms hash 510b126e1d4ced49
+ZZSIZE 262144 in 135 ms hash fc605e6085911250
+ZZSIZE 1048574 in 426 ms hash d4b2d87a63f8d35b
+ZZALLDONE
+```
+
+Verbatim, whole lines from `verify/tls-browser-final-rows.log` (the final two-step-rebuilt bundle,
+after the fixed-text errors and the JSON metadata bound):
+
+```
+ZZSIZE 65536 in 77 ms hash 510b126e1d4ced49
+ZZSIZE 262144 in 93 ms hash fc605e6085911250
+ZZSIZE 1048574 in 289 ms hash d4b2d87a63f8d35b
+ZZALLDONE
+```
+
+The three hashes are identical in all four sweeps. Absolute times move with machine load; the
+published-tree control was not re-run in either hardened pass, so no hardened/browser ratio is
+claimed. A small `tls.connect` with
+`rejectUnauthorized:false` printed
+`ZZSECURE TLSv1.3 | ZZECHO ping | ZZFINISHED` on the rebuilt bundle, so the TLS 1.3 handshake and
+record path work in the browser. `rejectUnauthorized:false` DISABLES certificate verification, so
+this is NOT a certificate-validation witness; `check-uplink-tls.mts` (with a CA) is that witness.
+
+HELD, and a pre-existing failure rather than a regression: a 4 MiB round trip in the browser ends
+with `ZZERROR ERR_SSL_DECRYPTION_FAILED_OR_BAD_RECORD_MAC decryption failed or bad record mac` on
+BOTH trees. The published tree's bundle has zero binary AEAD markers, so the failure cannot come
+from this change; the fixture's cumulative receive counter logged `CONN received=8388624`
+across several connections before the inbound record error, so outbound bytes did reach the
+server. That counter is cumulative, not a per-connection byte count. The 6 MiB and 4 MiB Node-hosted round trips in W11 and
+`check-uplink-tls.mts` pass with the same hash, so this is specific to a large in-browser transfer
+and is filed, not fixed. No 4 MiB real-Chrome throughput claim is made.
+
 ## Swarm runs (in-repo record)
 
 Two adversarial verification swarms plus the recursive implementation/research parents ran on frozen trees:
@@ -199,7 +384,7 @@ Two adversarial verification swarms plus the recursive implementation/research p
 
 ## Not witnessed here
 
-A hidden or throttled browser tab, two concurrent browser tabs sharing one gateway, a
+A 4 MiB TLS round trip in real Chrome (fails on both trees, W12), a hidden or throttled browser tab, two concurrent browser tabs sharing one gateway, a
 production `vite build`, a browser-driven WebSocket `101` upgrade, a raw-TCP bridge port in a
 browser, streaming request or response bodies (the `FETCH`/`FETCH_HEAD` frames are RESERVED
 and NOT IMPLEMENTED; the buffered endpoint is unary), a restart of the published Vite-plugin

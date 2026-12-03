@@ -1,5 +1,5 @@
-import { CAPABILITIES } from './index';
-import { CapabilityContext, CapabilityEnvelope } from './types';
+import { BYTES_OUT_CAPABILITIES, CAPABILITIES } from './index';
+import { BytesCapabilityEnvelope, CapabilityContext, CapabilityEnvelope } from './types';
 
 /**
  * Turns any thrown value into the envelope the guest turns back into an Error. Extra own
@@ -59,6 +59,42 @@ export function invokeSync(op: string, argsJson: string, context: CapabilityCont
  */
 export function invokeSyncBytes(op: string, argsJson: string, bytes: Uint8Array, context: CapabilityContext): CapabilityEnvelope {
     return invokeWith(op, argsJson, context, bytes);
+}
+
+/** The failure half of a capability envelope, retyped for the bytes-answer channel. */
+function bytesFailure(error: unknown): BytesCapabilityEnvelope {
+    const envelope = errorEnvelope(error);
+    if (envelope.ok) return { ok: false, code: 'ERR_CAPABILITY', message: 'a failure envelope was expected' };
+    return envelope;
+}
+
+/** Runs a capability whose payload and answer are both bytes. Only BYTES_OUT_CAPABILITIES is reachable here. */
+export function invokeSyncBytesOut(op: string, argsJson: string, bytes: Uint8Array, context: CapabilityContext): BytesCapabilityEnvelope {
+    const handler = Object.prototype.hasOwnProperty.call(BYTES_OUT_CAPABILITIES, op)
+        ? BYTES_OUT_CAPABILITIES[op] : undefined;
+    if (typeof handler !== 'function') {
+        return bytesFailure(Object.assign(new Error('unknown binary capability'), { code: 'ERR_UNKNOWN_CAPABILITY' }));
+    }
+    let args: unknown;
+    try {
+        args = JSON.parse(argsJson);
+    } catch {
+        /* A parse error quotes the offending input. Do not echo guest-controlled text back. */
+        return bytesFailure(Object.assign(new Error('invalid binary capability arguments'), { code: 'ERR_TLS_INVALID_ARG' }));
+    }
+    try {
+        const answer = handler(args, context, bytes);
+        if (answer instanceof Promise) {
+            answer.catch(() => undefined);
+            return bytesFailure(Object.assign(new Error('a binary capability cannot be asynchronous'), { code: 'ERR_ASYNC_CAPABILITY' }));
+        }
+        if (!(answer instanceof Uint8Array)) {
+            return bytesFailure(Object.assign(new Error('a binary capability returned no bytes'), { code: 'ERR_CAPABILITY' }));
+        }
+        return { ok: true, bytes: answer };
+    } catch (error) {
+        return bytesFailure(error);
+    }
 }
 
 function invokeWith(op: string, argsJson: string, context: CapabilityContext, bytes: Uint8Array | undefined): CapabilityEnvelope {

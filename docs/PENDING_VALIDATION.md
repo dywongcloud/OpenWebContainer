@@ -9,7 +9,7 @@ no-reload witness for a gateway-ONLY restart: its page origin is a harness-only 
 it does NOT cover restarting the published Vite plugin. W2's browser runs used a stale worker
 bundle through two wrong workspace links; W9 is the corrected-bundle re-run to cite.
 
-Witnesses: W1 `node scripts/check-uplink-gate.mjs` (14 suites, default and OWC_LIVE=1);
+Witnesses: W1 `node scripts/check-uplink-gate.mjs` (17 suites, default and OWC_LIVE=1);
 W2 real Chrome on :5173 (PG_OK, REDIS_OK, DENIED, TLS_OK, REST_OK, EXPOSE :3000, host-side 200, /info 421; pre-link-correction bundle);
 W3 `check-container-bridge.mts` (container.expose + gateway restart with a new token in a Node-hosted container);
 W4 `tsc --noEmit` for gateway, core, api, playground app and playground node;
@@ -18,18 +18,20 @@ W6 shadowed-openssl mutation (check-uplink-tls exits 1, gate exits 1);
 W7 docs grep for streaming, "five measured", OWC_LIVE and phantom FETCH claims;
 W8 byte-compare the 51 feature-commit blobs against this tree;
 W9 corrected-bundle full real-Chrome re-run after both workspace links were repointed;
-W10 gateway-only restart with distinct BEFORE_PONG/AFTER_PONG markers on the corrected bundle.
+W10 gateway-only restart with distinct BEFORE_PONG/AFTER_PONG markers on the corrected bundle;
+W11 `check-tls-throughput.mts` (15 checks: binary AEAD parity, size/AAD/prototype-key bounds, within-run boundary ratio, 4 MiB bulk hash; 19 with the optional two-tree A/B) and `check-tls-bridge-bound.mts` (bridge bound before the host copy) and `check-tls-fallback.mts` (mixed-bridge fallback);
+W12 real Chrome on :5173 (small TLS handshake, 64 KiB/256 KiB/1 MiB round trips on both trees, rebuilt-bundle markers).
 
 ## Changed files
 
-- `AGENTS.md` | owc-aaa-claims-closure | W7 docs grep + W8 published blob compare + W1 gate
+- `AGENTS.md` | owc-aaa-claims-closure, owc-tls-throughput | W1 gate + W4 tsc + W7 docs grep + W8 blob compare + W11/W12 + full audit (29942 bytes)
 - `Readme.md` | owc-aaa-claims-closure | W7 docs grep + W8 published blob compare + W1 gate
 - `apps/playground/src/App.tsx` | owc-aaa-inbound-exposure | W1 gate + W2 real Chrome + W3 full-container bridge + W4 tsc + W5 dist
 - `apps/playground/src/hooks/useContainer.ts` | owc-aaa-inbound-exposure | W1 gate + W2 real Chrome + W3 full-container bridge + W4 tsc + W5 dist
 - `docs/README.md` | owc-aaa-claims-closure | W7 docs grep + W8 published blob compare + W1 gate
 - `docs/api.md` | owc-aaa-claims-closure | W7 docs grep + W8 published blob compare + W1 gate
 - `docs/architecture.md` | owc-aaa-claims-closure | W7 docs grep + W8 published blob compare + W1 gate
-- `docs/external-databases.md` | owc-aaa-claims-closure | W7 docs grep + W8 published blob compare + W1 gate
+- `docs/external-databases.md` | owc-aaa-claims-closure, owc-tls-throughput | W1 gate + W7 docs grep + W8 blob compare + W11/W12 ratios
 - `docs/known-limitations.md` | owc-aaa-claims-closure | W7 docs grep + W8 published blob compare + W1 gate
 - `docs/reference/isolation-boundaries.md` | owc-aaa-claims-closure | W7 docs grep + W8 published blob compare + W1 gate
 - `docs/workflows.md` | owc-aaa-claims-closure | W7 docs grep + W8 published blob compare + W1 gate
@@ -41,7 +43,7 @@ W10 gateway-only restart with distinct BEFORE_PONG/AFTER_PONG markers on the cor
 - `packages/core/scripts/build-ca-roots.mjs` | owc-aaa-session-continuity | W1 gate + W3 full-container bridge (T3) + W4 tsc + W5 dist
 - `packages/core/scripts/check-container-bridge.mts` | owc-aaa-session-continuity | W1 gate + W3 full-container bridge (T3) + W4 tsc + W5 dist
 - `packages/core/scripts/check-uplink-fixes.mts` | owc-aaa-session-continuity | W1 gate + W3 full-container bridge (T3) + W4 tsc + W5 dist
-- `packages/core/scripts/check-uplink-gate.mjs` | owc-aaa-session-continuity | W1 gate + W3 full-container bridge (T3) + W4 tsc + W5 dist
+- `packages/core/scripts/check-uplink-gate.mjs` | owc-aaa-session-continuity, owc-tls-throughput | W1 gate (17 suites, 0 failed, 0 held) + W3 T3 + W4 tsc + W5 dist
 - `packages/core/scripts/check-uplink-inbound.mts` | owc-aaa-inbound-exposure | W1 gate + W2 real Chrome + W3 full-container bridge + W4 tsc + W5 dist
 - `packages/core/scripts/check-uplink-tls.mts` | owc-aaa-session-continuity | W1 gate + W3 full-container bridge (T3) + W4 tsc + W5 dist
 - `packages/core/src/container.ts` | owc-aaa-inbound-exposure | W1 gate + W2 real Chrome + W3 full-container bridge + W4 tsc + W5 dist
@@ -70,11 +72,24 @@ W10 gateway-only restart with distinct BEFORE_PONG/AFTER_PONG markers on the cor
 - `packages/gateway/src/vite.ts` | owc-aaa-inbound-exposure | W1 gate + W2 real Chrome + W3 full-container bridge + W4 tsc + W5 dist
 
 - `packages/gateway/scripts/check-gateway-fetch-bounds.mts` | owc-aaa-http-rest | W1 gate + W4 tsc
-- `docs/VALIDATION_WITNESSES.md` | owc-aaa-claims-closure | W1..W8 literal outputs
+- `docs/VALIDATION_WITNESSES.md` | owc-aaa-claims-closure, owc-tls-throughput | W1..W12 literal outputs
 
 - `.claude/workflows/owc-aaa-recursive-swarm.js` | owc-aaa-claims-closure | W7 docs grep + W1 gate
 - `.claude/workflows/owc-aaa-swarm-cell.js` | owc-aaa-claims-closure | W7 docs grep + W1 gate
-- `docs/PENDING_VALIDATION.md` | owc-aaa-claims-closure | W7 docs grep + W8 published blob compare
+- `docs/PENDING_VALIDATION.md` | owc-aaa-claims-closure, owc-tls-throughput | W7 docs grep + W8 blob compare + W11/W12 ledger
+
+- `packages/core/src/process/executors/node/runtime/capabilities/types.ts` | owc-tls-throughput | W1 gate + W4 tsc + W11 parity
+- `packages/core/src/process/executors/node/runtime/capabilities/tls-crypto.ts` | owc-tls-throughput | W1 gate + W4 tsc + W11 parity / error paths
+- `packages/core/src/process/executors/node/runtime/capabilities/index.ts` | owc-tls-throughput | W1 gate + W4 tsc + W11 registry isolation
+- `packages/core/src/process/executors/node/runtime/capabilities/dispatch.ts` | owc-tls-throughput | W1 gate + W4 tsc + W11 unknown-op refusal
+- `packages/core/src/process/executors/node/runtime/host-bridge.ts` | owc-tls-throughput | W1 gate + W4 tsc + W5 dist + W11 binary answer
+- `packages/core/src/process/executors/node/process.ts` | owc-tls-throughput | W1 gate + W4 tsc + W5 dist + W11 binary answer
+- `packages/core/src/process/executors/node/runtime/guest/spine.ts` | owc-tls-throughput | W1 gate + W4 tsc + W5 dist + W11 guest helper
+- `packages/core/src/process/executors/node/runtime/guest/modules/tls-engine.ts` | owc-tls-throughput | W1 gate + W4 tsc + W5 dist + W11 A/B + check-uplink-tls 6 MiB hash
+- `packages/core/src/process/executors/node/runtime/guest/modules/tls.ts` | owc-tls-throughput | W1 gate + W4 tsc + W5 dist + W11 A/B
+- `packages/core/scripts/check-tls-throughput.mts` | owc-tls-throughput | W1 gate (15 checks) + W11 A/B control
+- `packages/core/scripts/check-tls-bridge-bound.mts` | owc-tls-throughput | W1 gate + W11 bridge bound
+- `packages/core/scripts/check-tls-fallback.mts` | owc-tls-throughput | W1 gate + W11 mixed-bridge fallback
 
 ## Out of reach (held, not rows)
 

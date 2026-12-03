@@ -34,6 +34,19 @@ const SUITES = [
     /* OWC_LIVE=1 adds the public-host canary (needs the internet); the default gate is offline. */
     { name: 'check-uplink-tls', cwd: root, script: 'scripts/check-uplink-tls.mts',
       floor: process.env.OWC_LIVE === '1' ? 10 : 9, env: {} },
+    /* The portable suite runs 15 checks. OWC_TLS_BASELINE_TREE adds the two-tree A/B control
+       (19 checks) and is deliberately not inherited from the environment here: the gate is a
+       reproducible offline witness, not a machine-load-sensitive comparison. */
+    { name: 'check-tls-throughput', cwd: root, script: 'scripts/check-tls-throughput.mts',
+      floor: 15, env: { OWC_TLS_BASELINE_TREE: '' } },
+    /* A separate mock-QuickJS-context witness that the host bridge bounds the payload BEFORE it
+       copies the guest ArrayBuffer into the host heap. */
+    { name: 'check-tls-bridge-bound', cwd: root, script: 'scripts/check-tls-bridge-bound.mts',
+      floor: 2, env: {} },
+    /* The guest spine must fall back to the base64 capability when an older host bridge lacks
+       capBytesOut, and must use the ArrayBuffer path when it is present. */
+    { name: 'check-tls-fallback', cwd: root, script: 'scripts/check-tls-fallback.mts',
+      floor: 3, env: {} },
 ];
 
 const generated = [

@@ -2,7 +2,7 @@ import { QuickJSContext, QuickJSHandle } from 'quickjs-emscripten';
 import { IFileSystem } from '../../../../filesystem';
 import { NodeResolver, ResolveMode, dirnameOf } from './resolver';
 import { base64ToBytes, bytesToBase64 } from '../../../../utils/bytes';
-import { CapabilityEnvelope } from './capabilities/types';
+import { BytesCapabilityEnvelope, CapabilityEnvelope, MAX_BYTES_OUT_ARGS, MAX_BYTES_OUT_PAYLOAD } from './capabilities/types';
 import type { MaybeAsync } from './capabilities/dispatch';
 import { installWasmBridge } from './wasm-host';
 
@@ -44,6 +44,11 @@ export interface HostBridgeDeps {
      * of the guest heap, so nothing encodes or decodes it. The JSON arguments carry metadata only.
      */
     capabilityBytes: (op: string, argsJson: string, bytes: Uint8Array) => CapabilityEnvelope;
+    /**
+     * A capability whose payload AND answer are bytes. Success must come back as an ArrayBuffer the
+     * guest can read without a codec; failure comes back as the ordinary JSON error envelope string.
+     */
+    capabilityBytesOut: (op: string, argsJson: string, bytes: Uint8Array) => BytesCapabilityEnvelope;
     /** Asynchronous capability; the guest's pending operation `opId` is settled later. */
     startOperation: (op: string, argsJson: string, opId: number) => void;
     holdRef: (delta: number) => void;
@@ -389,6 +394,46 @@ export function installHostBridge(context: QuickJSContext, deps: HostBridgeDeps)
         copy.set(view);
         lifetime.dispose();
         return context.newString(JSON.stringify(deps.capabilityBytes(text(op), text(args), copy)));
+    });
+    /**
+     * The same binary channel with a binary answer. The payload is copied out of the guest heap once;
+     * on success `newArrayBuffer` copies the answer into the guest heap once. Both copies are typed
+     * arrays, not strings, so a 16 KiB TLS record no longer crosses the boundary as base64 in JSON.
+     * Failure is a JSON string, which the guest helper turns back into an Error.
+     */
+    define('capBytesOut', (op, args, bytes) => {
+        const lifetime = context.getArrayBuffer(bytes);
+        const view = lifetime.value;
+        /* Bound the allocation BEFORE copying out of the guest heap: an unbounded new Uint8Array
+           here would let any caller of the binary channel ask the host for an arbitrary heap
+           allocation, whatever the capability later decides. */
+        if (view.length > MAX_BYTES_OUT_PAYLOAD) {
+            lifetime.dispose();
+            return context.newString(JSON.stringify({
+                ok: false,
+                code: 'ERR_TLS_INVALID_ARG',
+                message: 'binary capability payload exceeds the size limit'
+            }));
+        }
+        const copy = new Uint8Array(view.length);
+        copy.set(view);
+        lifetime.dispose();
+        /* The JSON metadata is small by contract (algorithm, key, nonce, AAD). Bound it as well
+           so a guest cannot make JSON.parse allocate an unbounded string either. */
+        const argsJson = text(args);
+        if (argsJson.length > MAX_BYTES_OUT_ARGS) {
+            return context.newString(JSON.stringify({
+                ok: false,
+                code: 'ERR_TLS_INVALID_ARG',
+                message: 'binary capability arguments exceed the size limit'
+            }));
+        }
+        const envelope = deps.capabilityBytesOut(text(op), argsJson, copy);
+        if (!envelope.ok) return context.newString(JSON.stringify(envelope));
+        const whole = envelope.bytes.byteOffset === 0 && envelope.bytes.byteLength === envelope.bytes.buffer.byteLength
+            ? envelope.bytes.buffer as ArrayBuffer
+            : envelope.bytes.slice().buffer as ArrayBuffer;
+        return context.newArrayBuffer(whole);
     });
     define('start', (op, args, opId) => {
         deps.startOperation(text(op), text(args), context.getNumber(opId));

@@ -95,7 +95,18 @@ Both routes are implemented; their wire shapes are frozen in `packages/gateway/s
 - A single `write()` of more than 64 MiB fails `ENOBUFS` (host Node would buffer it); smaller writes wait for the wire.
 - **UDP never leaves the container.**
 - **TLS 1.2 is not implemented.** Servers that accept only TLS 1.2 (SQL Server through `tedious`, RDS PostgreSQL 12-15, Aurora MySQL v2, and some CDN-fronted hosts such as `registry.npmjs.org`) answer with `ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION`.
-- **TLS is slow**: about 1 MB/s measured, because record crypto crosses the capability boundary as base64 (the bulk of the cost). Queries and small results are fine; bulk loads are not.
+- **TLS bulk throughput improved, but TLS 1.2 is still absent.** The old path moved every 16 KiB
+  record across the capability boundary as base64 in JSON, in both directions, and measured about
+  1 MB/s. AEAD record bodies now cross as an `ArrayBuffer` (`tls.aead.sealBytes` /
+  `tls.aead.openBytes` over the binary capability channel), while the algorithm, key, nonce and AAD
+  stay as small JSON fields. Both source trees were imported into ONE Node process and run against
+  the same TLS echo server and gateway in alternating order, so a warming machine cannot favour one
+  side. A 4 MiB round trip went from a 5027 ms median to 386.5 ms (13.0x) with the same SHA-256
+  and byte count; five runs gave 9.8-13.0x, the last two on the hardened tree 10.437x and 9.773x. The boundary
+  alone measured 4.4-5.4x. These are within-run ratios on a loaded machine (BOTH sides slowed in
+  the last run), not a peak throughput claim; `docs/VALIDATION_WITNESSES.md` W11/W12 have the
+  literal outputs and ceilings.
+  Query and small-result latency are dominated by the handshake, not this transfer.
 - TLS engine limits the audit found and this change did not touch: no cap on the size of a server's `Certificate` message (a 6.5 MB one stalls the container for about 15 s; Node refuses more than 100 KiB), no receive backpressure and no detection of a dead carrier on a TLS socket wrapped around another socket (`tls.connect({ socket })`, the STARTTLS shape), and `setDefaultCACertificates` takes its argument unvalidated. Revocation lists are refused (`crl` throws), not checked.
 - Not exercised: `mysql2`, `mongodb`, `postgres.js` and `tedious` against real servers (they use the same `net`/`tls` surface and are expected to work), a Next.js app's database access, and hidden-tab behaviour (a throttled tab slows the gateway connection with it).
 - **The engine-level ALS/`workStore` invariant is still open.** QuickJS resumes a native `await` without the guest's patched `Promise.prototype.then`, so the store is lost; Next.js processes are lowered at the host instead (`AGENTS.md:133-165`, `docs/known-limitations.md:66`). No fix is claimed here.

@@ -46,6 +46,31 @@ function callCapBytes(op, args, bytes) {
   return envelope.value;
 }
 
+/* A capability whose answer is bytes too: host.capBytesOut hands back an ArrayBuffer, or a JSON
+   error envelope string when the capability refused. The bytes are the whole point -- no codec.
+   An older host bridge has no capBytesOut; fall back to the equivalent base64 capability so a
+   mixed bundle still completes TLS records instead of breaking every one of them. */
+function callCapBytesResult(op, args, bytes) {
+  if (typeof host.capBytesOut !== 'function') {
+    var legacy = op === 'tls.aead.sealBytes' ? 'tls.aead.seal'
+      : op === 'tls.aead.openBytes' ? 'tls.aead.open' : null;
+    if (legacy === null) throw new Error('an unsupported binary capability was requested');
+    var copy = {}, keys = Object.keys(args || {});
+    for (var k = 0; k < keys.length; k++) copy[keys[k]] = args[keys[k]];
+    if (legacy === 'tls.aead.seal') copy.plaintext = encodeBase64(bytes);
+    else copy.ciphertext = encodeBase64(bytes);
+    var value = callCap(legacy, copy);
+    return decodeBase64(legacy === 'tls.aead.seal' ? value.ciphertext : value.plaintext);
+  }
+  var answer = host.capBytesOut(op, JSON.stringify(args === undefined ? {} : args), bytesBufferOf(bytes));
+  if (typeof answer === 'string') {
+    var envelope = JSON.parse(answer);
+    if (!envelope.ok) throw operationError(envelope);
+    throw new Error(op + ' returned no bytes');
+  }
+  return new Uint8Array(answer);
+}
+
 function callOp(op, args) {
   var opId = nextOpId++;
   return new Promise(function (resolve, reject) {
