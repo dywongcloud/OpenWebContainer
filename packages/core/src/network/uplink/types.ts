@@ -107,8 +107,8 @@ export interface Uplink {
     connect(host: string, port: number, family: 0 | 4 | 6, handlers: UplinkStreamHandlers): UplinkStream;
     /** Resolves `name` with the gateway's resolver. `rrtype` 0 asks for addresses; others are DNS type numbers (1 A, 28 AAAA, 33 SRV, 16 TXT, ...). */
     resolve(name: string, rrtype: number): Promise<unknown>;
-    /** Opens one streaming HTTP exchange on a FETCH stream. Returns at once; the outcome arrives on `handlers`. */
-    fetch(request: FetchRequest, handlers: UplinkFetchHandlers): UplinkFetch;
+    /** Optional streaming HTTP exchange on a FETCH stream; a typed legacy uplink need not implement it. Returns at once; the outcome arrives on `handlers`. */
+    fetch?(request: FetchRequest, handlers: UplinkFetchHandlers): UplinkFetch;
     /** False while the gateway is known to be unreachable, so callers can fall back to what they did before. */
     available(): boolean;
     /** The features the current WELCOME advertised; an empty list before the first session opened. */

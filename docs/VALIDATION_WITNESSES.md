@@ -405,7 +405,7 @@ PASS check-inbound exit=0 pass=32 (floor 32) fail=0 held=0
 PASS check-gateway-fetch exit=0 pass=28 (floor 28) fail=0 held=0
 PASS check-gateway-fixes exit=0 pass=34 (floor 34) fail=0 held=0
 PASS check-gateway-fetch-stream exit=0 pass=37 (floor 37) fail=0 held=0
-PASS check-uplink-fetch exit=0 pass=19 (floor 19) fail=0 held=0
+PASS check-uplink-fetch exit=0 pass=21 (floor 21) fail=0 held=0
 PASS check-http-wire-route exit=0 pass=15 (floor 15) fail=0 held=0
 PASS check-uplink exit=0 pass=16 (floor 16) fail=0 held=0
 PASS check-uplink-guest exit=0 pass=18 (floor 18) fail=0 held=0
@@ -438,7 +438,7 @@ CHECK PASS early CLOSE: the unanswered upstream requests are aborted -- before=2
 CHECK PASS coexistence: the buffered JSON endpoint still answers 200
 ```
 
-`tsx scripts/check-uplink-fetch.mts` in `packages/core` (whole lines, abridged selection of its 19
+`tsx scripts/check-uplink-fetch.mts` in `packages/core` (whole lines, abridged selection of its 21
 checks):
 
 ```

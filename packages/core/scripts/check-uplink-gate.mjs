@@ -27,7 +27,7 @@ const SUITES = [
     { name: 'check-gateway-fixes', cwd: gateway, script: 'scripts/check-gateway-fixes.mts', floor: 34, env: {} },
     /* The streaming FETCH/FETCH_HEAD wire path: gateway frame half, then the core uplink client half. */
     { name: 'check-gateway-fetch-stream', cwd: gateway, script: 'scripts/check-gateway-fetch-stream.mts', floor: 37, env: {} },
-    { name: 'check-uplink-fetch', cwd: root, script: 'scripts/check-uplink-fetch.mts', floor: 19, env: {} },
+    { name: 'check-uplink-fetch', cwd: root, script: 'scripts/check-uplink-fetch.mts', floor: 21, env: {} },
     { name: 'check-http-wire-route', cwd: root, script: 'scripts/check-http-wire-route.mts', floor: 15, env: {} },
     { name: 'check-uplink', cwd: root, script: 'scripts/check-uplink.mts', floor: 16, env: {} },
     { name: 'check-uplink-guest', cwd: root, script: 'scripts/check-uplink-guest.mts', floor: 18, env: {} },

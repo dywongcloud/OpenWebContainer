@@ -6,6 +6,7 @@
  * no browser, no secrets in output and no module-level state.
  */
 import { once } from 'node:events';
+import { readFileSync } from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import { createGateway } from '../../gateway/src/server.ts';
@@ -90,6 +91,12 @@ function start(recorder: FetchRecorder, owner: GatewayClient, request: P.FetchRe
 }
 
 try {
+    const typesText = readFileSync(new URL('../src/network/uplink/types.ts', import.meta.url), 'utf8');
+    const indexText = readFileSync(new URL('../src/index.ts', import.meta.url), 'utf8');
+    check('typed legacy uplink: fetch is OPTIONAL on Uplink', /fetch\?\(request: FetchRequest, handlers: UplinkFetchHandlers\): UplinkFetch;/.test(typesText));
+    check('public API: streaming types are exported from the core entry',
+        /UplinkFetch, UplinkFetchHandlers/.test(indexText) && /FetchRequest, FetchHead/.test(indexText));
+
     // ---- a first exchange opens the session and advertises the feature
     const first = new FetchRecorder(true);
     const handle = start(first, client, { method: 'GET', url: url('/echo'), headers: [], body: false, redirect: 'manual' });

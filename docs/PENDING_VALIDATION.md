@@ -21,7 +21,7 @@ W9 corrected-bundle full real-Chrome re-run after both workspace links were repo
 W10 gateway-only restart with distinct BEFORE_PONG/AFTER_PONG markers on the corrected bundle;
 W11 `check-tls-throughput.mts` (15 checks: binary AEAD parity, size/AAD/prototype-key bounds, within-run boundary ratio, 4 MiB bulk hash; 19 with the optional two-tree A/B) and `check-tls-bridge-bound.mts` (bridge bound before the host copy) and `check-tls-fallback.mts` (mixed-bridge fallback);
 W12 real Chrome on :5173 (small TLS handshake, 64 KiB/256 KiB/1 MiB round trips on both trees, rebuilt-bundle markers);
-W13 streaming FETCH/FETCH_HEAD offline: `check-gateway-fetch-stream.mts` (37), `check-uplink-fetch.mts` (19), `check-http-wire-route.mts` (15), W1's 22-suite gate and the recursive swarm `wf_fd0f8ac9-541` (read-only research);
+W13 streaming FETCH/FETCH_HEAD offline: `check-gateway-fetch-stream.mts` (37), `check-uplink-fetch.mts` (21), `check-http-wire-route.mts` (15), W1's 22-suite gate and the recursive swarm `wf_fd0f8ac9-541` (read-only research);
 W14 `check-redis-driver.mts` (13, real ioredis in a Node-hosted guest against an in-process RESP fixture; needs `OWC_DB_PACKAGES`, NOT in the gate);
 W15 `check-virtual-nic.mts` (29), `examples/virtual-nic/live-nic.mts` (6), `check-cluster-namespace.mts` (15) and the bounded Rust/WASM measurement (no Rust code added).
 
@@ -111,10 +111,11 @@ W15 `check-virtual-nic.mts` (29), `examples/virtual-nic/live-nic.mts` (6), `chec
 - `packages/gateway/scripts/check-gateway-fetch-stream.mts` | owc-aaa-streaming-nic | W13 (37 checks)
 - `packages/gateway/scripts/check-gateway-fixes.mts` | owc-aaa-streaming-nic | W1 gate (phantom-frame regressions updated to the implemented path)
 - `packages/core/src/network/uplink/protocol.ts` | owc-aaa-streaming-nic | W1 generated-copy check
-- `packages/core/src/network/uplink/client.ts` | owc-aaa-streaming-nic | W1 gate + W13 (19 checks)
-- `packages/core/src/network/uplink/types.ts` | owc-aaa-streaming-nic | W4 tsc + W13
+- `packages/core/src/network/uplink/client.ts` | owc-aaa-streaming-nic | W1 gate + W13 (21 checks)
+- `packages/core/src/network/uplink/types.ts` | owc-aaa-streaming-nic | W4 tsc + W13 (optional fetch keeps typed legacy uplinks valid)
+- `packages/core/src/index.ts` | owc-aaa-streaming-nic | W4 tsc + W13 (streaming types exported)
 - `packages/core/src/process/executors/node/runtime/capabilities/http.ts` | owc-aaa-streaming-nic | W13 (15 checks: wire arm + unchanged buffered fallback)
-- `packages/core/scripts/check-uplink-fetch.mts` | owc-aaa-streaming-nic | W13 (19 checks)
+- `packages/core/scripts/check-uplink-fetch.mts` | owc-aaa-streaming-nic | W13 (21 checks)
 - `packages/core/scripts/check-http-wire-route.mts` | owc-aaa-streaming-nic | W13 (15 checks)
 - `packages/core/scripts/check-uplink-gate.mjs` | owc-aaa-streaming-nic | W1 (22 suites, 0 failed, 0 held)
 - `packages/core/src/network/virtual/nic.ts` | owc-aaa-streaming-nic | W15 (29 checks)
