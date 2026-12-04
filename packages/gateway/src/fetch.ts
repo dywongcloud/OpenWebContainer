@@ -1,7 +1,7 @@
 /**
- * The gateway's HTTP fetch kernel. It is a BUFFERED transport: one request body in, one response body out. The
- * FETCH/FETCH_HEAD wire frames are RESERVED for a future streaming path and are NOT implemented; an authenticated
- * FETCH frame is refused as Unsupported. This kernel and the JSON endpoint that wraps it are unary only.
+ * The gateway's HTTP fetch kernel. It is a BUFFERED kernel: one request body in, one response body out. Both the
+ * buffered `POST <path>/fetch` endpoint and the streaming FETCH/FETCH_HEAD wire path call `executeFetch`; the wire
+ * path (fetch-stream.ts) streams that bounded answer to the client over CREDIT, and this kernel has no frame state.
  *
  * The policy judges the URL, resolves it once, and the socket is opened to the ADDRESS the policy returned, never to the name again
  * (SNI is the original hostname). Every redirect hop is judged the same way, before any socket for that hop is opened. Nothing is

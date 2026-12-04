@@ -31,6 +31,8 @@ export const TOKEN_SUBPROTOCOL_PREFIX = 'owc-token.';
 export const MAX_FETCH_BODY_BYTES = 11 * 1024 * 1024;
 /** Hard cap on one JSON fetch request or answer, enforced on both sides of the endpoint. */
 export const MAX_FETCH_JSON_BYTES = 16 * 1024 * 1024;
+/** Hard cap on one FETCH or FETCH_HEAD JSON payload on the streaming wire path. */
+export const MAX_FETCH_HEAD_BYTES = 64 * 1024;
 
 export const Type = {
 	// session
@@ -48,9 +50,12 @@ export const Type = {
 	// dns
 	Resolve: 0x10,
 	Resolved: 0x90,
-	// http: RESERVED, NOT IMPLEMENTED. The buffered JSON endpoint at <path>/fetch is the only
-	// implemented HTTP route. No session advertises a fetch feature and no frame of these two
-	// types is dispatched; a peer that sends FETCH receives FAIL(Unsupported).
+	// http: one streaming HTTP exchange. The buffered JSON endpoint at <path>/fetch is a SEPARATE
+	// unary route and stays for peers that do not advertise the `fetch` feature. A client opens an
+	// even stream with FETCH, sends its request body as DATA frames and then END; the gateway
+	// answers FETCH_HEAD once the upstream headers arrive, then the body as DATA frames, then END
+	// and a terminal CLOSE(Ok). FAIL(reason, detail) ends either phase. Both directions obey the
+	// WELCOME window and CREDIT, so a slow reader stalls only its own exchange.
 	Fetch: 0x20,
 	FetchHead: 0xa0,
 	// inbound
@@ -209,10 +214,12 @@ export function decodeResolve(payload: Uint8Array): { rrtype: number; name: stri
 }
 
 /**
- * RESERVED for a future streaming HTTP path; NOT IMPLEMENTED. The implemented HTTP route is the
- * buffered JSON endpoint `POST <path>/fetch`. No session advertises a fetch feature, `server.ts`
- * has no `case P.Type.Fetch`, and the core uplink client has no Fetch handling. A peer that sends
- * FETCH 0x20 receives FAIL(Unsupported). These shapes describe that reserved path only.
+ * The streaming HTTP path. FETCH opens one exchange on an even client stream, its request body
+ * follows as DATA frames and END; FETCH_HEAD answers on that same stream once the upstream headers
+ * arrive, and the response body follows as DATA frames, END and CLOSE(Ok). The same policy judging
+ * and redirect rules as the buffered endpoint apply (see the gateway's fetch.ts); only the
+ * transport differs. `body: false` starts the exchange at once, with no END required from the
+ * client; a DATA frame after such a start is a protocol violation.
  */
 export interface FetchRequest {
 	method: string;
@@ -229,6 +236,54 @@ export interface FetchHead {
 	headers: Array<[string, string]>;
 	url: string;
 	redirected: boolean;
+}
+
+/** JSON in, strict shape out. A malformed FETCH is refused before any policy judging or dialling. */
+export function decodeFetchRequest(payload: Uint8Array): FetchRequest | null {
+	if (payload.length > MAX_FETCH_HEAD_BYTES) return null;
+	let value: unknown;
+	try { value = JSON.parse(decoder.decode(payload)); } catch { return null; }
+	if (value === null || typeof value !== 'object' || Array.isArray(value)) return null;
+	const raw = value as Record<string, unknown>;
+	if (typeof raw.method !== 'string' || !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(raw.method)) return null;
+	if (typeof raw.url !== 'string' || raw.url.length === 0 || raw.url.length > 1024 * 1024 || /[\r\n\0]/.test(raw.url)) return null;
+	if (!Array.isArray(raw.headers)) return null;
+	const headers: Array<[string, string]> = [];
+	for (const entry of raw.headers) {
+		if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== 'string' || typeof entry[1] !== 'string') return null;
+		if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(entry[0]) || /[\r\n\0]/.test(entry[1])) return null;
+		headers.push([entry[0], entry[1]]);
+	}
+	if (typeof raw.body !== 'boolean') return null;
+	if (raw.redirect !== 'manual' && raw.redirect !== 'follow') return null;
+	const timeoutMs = raw.timeoutMs;
+	if (timeoutMs !== undefined && (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs <= 0)) return null;
+	const request: FetchRequest = { method: raw.method, url: raw.url, headers, body: raw.body, redirect: raw.redirect };
+	if (typeof timeoutMs === 'number') request.timeoutMs = Math.trunc(timeoutMs);
+	return request;
+}
+
+export function encodeFetchHead(head: FetchHead): Uint8Array {
+	return encoder.encode(JSON.stringify(head));
+}
+
+/** FETCH_HEAD is untrusted input from the gateway: every field is checked before the guest sees it. */
+export function decodeFetchHead(payload: Uint8Array): FetchHead | null {
+	if (payload.length > MAX_FETCH_HEAD_BYTES) return null;
+	let value: unknown;
+	try { value = JSON.parse(decoder.decode(payload)); } catch { return null; }
+	if (value === null || typeof value !== 'object' || Array.isArray(value)) return null;
+	const raw = value as Record<string, unknown>;
+	if (!Number.isInteger(raw.status) || (raw.status as number) < 100 || (raw.status as number) > 599) return null;
+	if (typeof raw.statusText !== 'string' || typeof raw.url !== 'string' || typeof raw.redirected !== 'boolean') return null;
+	if (!Array.isArray(raw.headers)) return null;
+	const headers: Array<[string, string]> = [];
+	for (const entry of raw.headers) {
+		if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== 'string' || typeof entry[1] !== 'string') return null;
+		if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(entry[0]) || /[\r\n\0]/.test(entry[1])) return null;
+		headers.push([entry[0], entry[1]]);
+	}
+	return { status: raw.status as number, statusText: raw.statusText, headers, url: raw.url, redirected: raw.redirected };
 }
 
 export interface ExposeRequest {

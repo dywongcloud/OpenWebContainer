@@ -294,7 +294,8 @@ guest-controlled names or operation strings. A second confirming panel (`wf_3ffd
 W11's fenced block mixed truncated lines from three suites and two runs while calling them
 verbatim, the W1/W6 shadowed-gate literal used an earlier revision's floor, and the ledger quoted
 a stale AGENTS.md byte count. Every quoted block in W1/W11/W12 is now whole lines verbatim from a
-named log, the stale literals are corrected, and the AGENTS.md audit note says 29942 bytes. The
+named log, the stale literals are corrected, and the AGENTS.md audit note says 29942 bytes (that figure is
+historical to c2f08a46; this tree's AGENTS.md is 29958 bytes). The
 tree was edited during that panel, so its verdict is not a judgement of this final revision. The QUIC guest bundle still uses the base64 `tls.aead.seal`/`open` ops and is NOT sped
 up. TLS 1.2 is still refused; `OWC_LIVE=1` printed
 `live registry.npmjs.org error ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION`. No claim about a green Next.js
@@ -382,12 +383,137 @@ Two adversarial verification swarms plus the recursive implementation/research p
   forward; the killed claim (stale `protocol.ts:NNN` anchors) was re-pinned anyway. Neither parent's
   judge/discovery/critic phases ran in full; no swarm is claimed exhaustive.
 
+## W13: streaming FETCH/FETCH_HEAD, offline
+
+The recursive agent-swarm workflow `wf_fd0f8ac9-541` (7 orient lanes, nested three-lens
+verification cells, 3 independent design approaches and 3 judges, 4 discovery angles, critic)
+researched this surface READ-ONLY on the published tree `c2f08a46`. Its design judges ranked a
+separate loopback-ingress design highest on operability; that design keeps `FETCH`/`FETCH_HEAD`
+RESERVED. The user's literal request was to implement those frames, so the shipped route is the
+authenticated-wire design instead. No swarm verdict is claimed as an endorsement of the shipped
+route, and no swarm agent edited the implementation tree.
+
+`node scripts/check-uplink-gate.mjs` in `packages/core` on the implementation tree (complete
+stdout, every line verbatim):
+
+```
+PASS uplink-protocol exit=0
+PASS ca-roots exit=0
+PASS check-gateway exit=0 pass=202 (floor 202) fail=0 held=0
+PASS check-wire exit=0 pass=60 (floor 60) fail=0 held=0
+PASS check-inbound exit=0 pass=32 (floor 32) fail=0 held=0
+PASS check-gateway-fetch exit=0 pass=28 (floor 28) fail=0 held=0
+PASS check-gateway-fixes exit=0 pass=34 (floor 34) fail=0 held=0
+PASS check-gateway-fetch-stream exit=0 pass=37 (floor 37) fail=0 held=0
+PASS check-uplink-fetch exit=0 pass=19 (floor 19) fail=0 held=0
+PASS check-http-wire-route exit=0 pass=15 (floor 15) fail=0 held=0
+PASS check-uplink exit=0 pass=16 (floor 16) fail=0 held=0
+PASS check-uplink-guest exit=0 pass=18 (floor 18) fail=0 held=0
+PASS check-uplink-inbound exit=0 pass=49 (floor 49) fail=0 held=0
+PASS check-uplink-fixes exit=0 pass=17 (floor 17) fail=0 held=0
+PASS check-virtual-nic exit=0 pass=29 (floor 29) fail=0 held=0
+PASS check-cluster-namespace exit=0 pass=15 (floor 15) fail=0 held=0
+PASS check-container-bridge exit=0 pass=7 (floor 7) fail=0 held=0
+PASS check-gateway-fetch-bounds exit=0 pass=6 (floor 6) fail=0 held=0
+PASS check-uplink-tls exit=0 pass=9 (floor 9) fail=0 held=0
+PASS check-tls-throughput exit=0 pass=15 (floor 15) fail=0 held=0
+PASS check-tls-bridge-bound exit=0 pass=2 (floor 2) fail=0 held=0
+PASS check-tls-fallback exit=0 pass=3 (floor 3) fail=0 held=0
+uplink gate: 22 suites, 0 failed, 0 held
+all uplink checks ran and passed
+```
+
+`tsx scripts/check-gateway-fetch-stream.mts` in `packages/gateway` (whole lines, abridged selection
+of its 37 checks; the full log is the check's own stdout):
+
+```
+CHECK PASS WELCOME: the fetch feature is advertised
+CHECK PASS FETCH_HEAD: one head frame with a decodable FetchHead
+CHECK PASS CREDIT stall: at most one window of DATA arrives before CREDIT -- bytes=2048
+CHECK PASS CREDIT: full 120 KiB body arrives byte-identically after grants
+CHECK PASS request body: 32 KiB sent over the CREDIT window
+CHECK PASS request body: upstream echoed the exact request bytes
+CHECK PASS redirect: every hop is re-judged (a 302 to the metadata address is refused)
+CHECK PASS early CLOSE: the unanswered upstream requests are aborted -- before=2 after=0
+CHECK PASS coexistence: the buffered JSON endpoint still answers 200
+```
+
+`tsx scripts/check-uplink-fetch.mts` in `packages/core` (whole lines, abridged selection of its 19
+checks):
+
+```
+CHECK PASS CREDIT stall: no more than one window is delivered without consumed() -- bytes=2048
+CHECK PASS CREDIT: consumed() releases the rest of a 100 KiB body -- bytes=102400
+CHECK PASS duplex: 40 KiB request body was streamed over CREDIT and echoed byte-identically -- bytes=40960
+CHECK PASS policy: a blocked address closes as EACCES with no head -- {"code":"EACCES","message":"EPOLICY the fetch could not be completed"}
+CHECK PASS session replacement: the live exchange fails exactly once -- {"code":"ECONNRESET","message":"the gateway configuration changed"}
+```
+
+`tsx scripts/check-http-wire-route.mts` in `packages/core` (whole lines, abridged selection of its
+15 checks):
+
+```
+CHECK PASS wire arm: the buffered POST endpoint was NOT used -- calls=0
+CHECK PASS wire arm: a 64 KiB streaming request body is echoed byte-identically
+CHECK PASS forced:tls-options stays a gateway decision and reaches the wire arm -- status=200 endpointCalls=0
+CHECK PASS fallback: an old session uses the buffered POST endpoint exactly once -- delta=1
+CHECK PASS EACCES invariant: a gateway decision with no config is still EACCES -- EACCES
+```
+
+Claim ceilings: these are OFFLINE, Node-hosted checks over real loopback sockets and a real
+gateway/WebSocket. No real-Chrome streaming witness is claimed. `executeFetch` still buffers the
+upstream response at `MAX_FETCH_BODY_BYTES` before streaming it over the wire, so unbounded
+upstream response streaming is NOT claimed. Request-body CREDIT is granted when bytes are
+BUFFERED into a bounded cap (`min(MAX_FETCH_BODY_BYTES, maxFetchBodyBytes)`, 11 MiB by default),
+not on consumed-driven backpressure; a `body: true` FETCH that never sends END is failed as
+Timeout by `fetchRequestTimeoutMs`. The buffered endpoint, the route decision's EACCES
+invariant and the existing 17 suites are unchanged.
+
+## W14: Redis/ioredis driver, offline
+
+`tsx scripts/check-redis-driver.mts` in `packages/core` installs the offline `ioredis` 6.1.0 tree
+into a Node-hosted guest, drives a real gateway and an in-process RESP fixture (whole lines,
+abridged selection of its 13 checks):
+
+```
+CHECK PASS the offline ioredis package tree is installed into the guest by explicit path -- files=83 packages=7
+CHECK PASS PING over guest net -> real gateway -> RESP fixture answers PONG -- PING PONG
+CHECK PASS a 200-command ioredis pipeline returns 200 ordered results -- PIPE 200 true
+CHECK PASS SUBSCRIBE is acknowledged by the RESP3 push frame -- SUBSCRIBE 1
+CHECK PASS a refused private address is EACCES with the policy reason and never reaches the fixture -- DENIED EACCES reason
+```
+
+This is an in-process RESP fixture, NOT a real Redis 8 engine and NOT a real-Chrome run; W2's
+`REDIS_OK from-chrome` is a prior published witness. No new driver code was written: `pg`,
+`ioredis` and `nats` already run through guest `net` -> uplink -> gateway. The suite needs the
+offline `OWC_DB_PACKAGES` tree and prints `HELD` with exit code 2 when it is absent, so it is
+deliberately NOT registered in the reproducible gate.
+
+## W15: virtual NIC, cluster namespace, Rust/WASM measurement
+
+`tsx scripts/check-virtual-nic.mts` gives 29 checks; `examples/virtual-nic/live-nic.mts` gives a
+live gateway-minted `<label>.localhost` hostname, a NIC-bound proxy and one host-side HTTP request
+to that hostname (6 checks). Neither is a real-Chrome tab request; the example's README carries the
+exact browser-side navigation steps. `tsx scripts/check-cluster-namespace.mts` gives 15 checks
+against host Node 24.15.0's `node:cluster` namespace and prints two residual gaps honestly: the
+preserved historical `worker` key leaves the guest one key longer than the host, and the guest
+`Worker` aliases the parent-side `cpChildClass()` constructor (name/arity differ; a child's
+`cluster.worker` is not an instance of it). This fixes the casing residual only, not the wider
+`owc-esm-builtin-namespace-surface` row.
+
+A READ-ONLY Rust/WASM lane measured a 418-byte `no_std` wasm32 header codec against the existing
+JS `encodeFrame` in one Node process (`N=200000`, 16 KiB body): JS header 356.5 ns/op, WASM call
+20.9 ns/op, but the realistic WASM boundary (copy in, call, copy out) 5033.1 ns/op vs JS full
+encode 4733.9 ns/op; initial linear memory 1 MiB. The repo has no Cargo.toml, Rust source, .wasm
+artifact or Rust build/CI step. Verdict: NOT faster and not more efficient end to end, so no Rust
+code was added. These are load-dependent within-run numbers on a loaded host, NOT peak throughput
+and NOT browser/QuickJS timings; no speedup of the host-side noble AES-GCM was measured.
+
 ## Not witnessed here
 
 A 4 MiB TLS round trip in real Chrome (fails on both trees, W12), a hidden or throttled browser tab, two concurrent browser tabs sharing one gateway, a
 production `vite build`, a browser-driven WebSocket `101` upgrade, a raw-TCP bridge port in a
-browser, streaming request or response bodies (the `FETCH`/`FETCH_HEAD` frames are RESERVED
-and NOT IMPLEMENTED; the buffered endpoint is unary), a restart of the published Vite-plugin
+browser, a real-Chrome streaming FETCH/FETCH_HEAD round trip (W13 is offline only), a restart of the published Vite-plugin
 gateway that keeps the same page (Vite's dev client reloads it; only the standalone CLI route in
 W10 kept a page), a browser page with no token anywhere in runtime memory, TLS 1.2, UDP, a driver
 other than `pg`/`ioredis`, the QuickJS ALS invariant (Next 16 dev/prerender), Fast Refresh

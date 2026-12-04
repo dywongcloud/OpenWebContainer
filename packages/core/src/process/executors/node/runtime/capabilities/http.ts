@@ -1,6 +1,7 @@
 import { CapabilityContext, CapabilityHandler } from './types';
 import { base64ToBytes, bytesToBase64, notifyGuestServer } from '../../../../../network/virtual/host-http';
 import * as P from '../../../../../network/uplink/protocol';
+import type { UplinkFetch, UplinkFetchHandlers } from '../../../../../network/uplink/types';
 
 /** Request headers that a browser fetch refuses, or that describe the transport rather than the message. */
 const TRANSPORT_HEADERS = new Set(['host', 'connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'content-length', 'upgrade', 'te', 'trailer', 'expect']);
@@ -364,6 +365,30 @@ function gatewayConfigOf(services: unknown): GatewayFetchConfig | null {
     return normalizeGatewayConfig(services);
 }
 
+/** The just-enough shape of a GatewayClient that offers the streaming FETCH wire path. */
+interface WireUplink {
+    fetch(request: P.FetchRequest, handlers: UplinkFetchHandlers): UplinkFetch;
+    features?(): readonly string[];
+}
+
+/**
+ * The uplink is read from this capability's own services on every call, never from a global. A
+ * gateway that does not advertise the `fetch` feature keeps the unchanged buffered POST arm: the
+ * route decision and its EACCES invariant are exactly as they were.
+ */
+function streamingUplinkOf(services: unknown): WireUplink | null {
+    try {
+        const network = (services as { network?: { getUplink?: () => unknown } } | null)?.network;
+        const uplink = network?.getUplink?.();
+        if (typeof uplink !== 'object' || uplink === null) return null;
+        const wire = uplink as Partial<WireUplink>;
+        if (typeof wire.fetch !== 'function' || !wire.features?.().includes('fetch')) return null;
+        return uplink as WireUplink;
+    } catch {
+        return null;
+    }
+}
+
 /** A process whose env cannot be read has no rules; decideRoute still classifies the request. */
 function capabilityEnv(context: CapabilityContext): Record<string, string> {
     try {
@@ -641,11 +666,103 @@ async function fetchGateway(args: FetchArgs, config: GatewayFetchConfig): Promis
 }
 
 /**
- * One request, one route, one attempt. The browser arm is literally the existing fetchExternal, so
- * npm traffic and CORS-open unary REST keep their ENOTFOUND/ETIMEDOUT/ECONNRESET answers byte for
- * byte. A gateway decision without a config is EACCES, never a silent fallthrough to the browser.
+ * The streaming FETCH/FETCH_HEAD wire arm. The same `gatewayPayload` shape that the buffered POST
+ * uses becomes a FetchRequest on one uplink stream: request bytes go through `write`/`end`, the
+ * response arrives as FETCH_HEAD then DATA/END, and `consumed` grants CREDIT for every chunk. The
+ * bearer token stays in the WebSocket subprotocol; no token, URL or header value is logged here.
+ * A gateway without the `fetch` feature never reaches this arm: routeFetch keeps the buffered POST.
  */
-function routeFetch(request: FetchArgs, env: Record<string, string>, config: GatewayFetchConfig | null): Promise<unknown> {
+function fetchWire(args: FetchArgs, config: GatewayFetchConfig, uplink: WireUplink): Promise<unknown> {
+    let target: URL;
+    try {
+        target = new URL(String(readField(args, 'url')));
+    } catch {
+        throw failure('ERR_INVALID_URL', 'Invalid URL');
+    }
+    if (target.protocol !== 'http:' && target.protocol !== 'https:') {
+        throw failure('ERR_INVALID_PROTOCOL', `Protocol "${target.protocol}" not supported. Expected "http:" or "https:"`);
+    }
+    const timeoutMs = Math.min(config.gatewayFetchTimeoutMs ?? FETCH_TIMEOUT_MS, FETCH_TIMEOUT_MS);
+    const payload = gatewayPayload(args, target, timeoutMs);
+    const maxBytes = Math.min(config.gatewayFetchMaxBytes ?? GATEWAY_JSON_LIMIT_BYTES, GATEWAY_JSON_LIMIT_BYTES);
+    const body = base64ToBytes(payload.bodyBase64);
+    if (body.length > P.MAX_FETCH_BODY_BYTES) throw failure('ENOBUFS', 'the request body exceeds the gateway fetch cap');
+    const request: P.FetchRequest = {
+        method: payload.method, url: payload.url, headers: payload.headers,
+        body: body.length > 0, redirect: 'manual', timeoutMs: payload.timeoutMs,
+    };
+    return new Promise<unknown>((resolve, reject) => {
+        const parts: Uint8Array[] = [];
+        let total = 0;
+        let head: P.FetchHead | null = null;
+        let finished = false;
+        let handle: UplinkFetch | null = null;
+        const timer = setTimeout(() => {
+            settle(failure('ETIMEDOUT', `gateway fetch timed out after ${timeoutMs} ms`, { syscall: 'read' }), true);
+        }, timeoutMs);
+        function settle(error: Error | null, cancel: boolean, result?: unknown): void {
+            if (finished) return;
+            finished = true;
+            clearTimeout(timer);
+            if (cancel) handle?.destroy(true);
+            if (error !== null) reject(error);
+            else resolve(result);
+        }
+        const handlers: UplinkFetchHandlers = {
+            onHead: (value) => { head = value; },
+            onData: (bytes) => {
+                if (finished) return;
+                total += bytes.length;
+                if (total > P.MAX_FETCH_BODY_BYTES) {
+                    settle(failure('ENOBUFS', 'the streaming fetch answer exceeds the fetch cap'), true);
+                    return;
+                }
+                parts.push(new Uint8Array(bytes));
+                handle?.consumed(bytes.length);
+            },
+            onEnd: () => {
+                if (head === null) {
+                    settle(failure('ERR_OWC_GATEWAY_FETCH', 'the streaming fetch answer has no head'), true);
+                    return;
+                }
+                const encoded = bytesToBase64(concatBytes(parts));
+                if (encoded.length > maxBytes) {
+                    settle(failure('ENOBUFS', 'the gateway fetch answer exceeds the JSON limit'), false);
+                    return;
+                }
+                settle(null, false, {
+                    status: head.status,
+                    statusText: head.statusText,
+                    headers: pairHeaders(head.headers),
+                    body: encoded,
+                    url: head.url !== '' ? head.url : target.href,
+                });
+            },
+            onClose: (error) => {
+                if (error !== undefined) {
+                    settle(failure(error.code, `the streaming gateway fetch could not be completed (${error.code})`, { route: 'gateway' }), false);
+                    return;
+                }
+                settle(failure('ECONNRESET', 'the streaming gateway fetch ended before its body'), false);
+            },
+        };
+        try {
+            handle = uplink.fetch(request, handlers);
+            if (body.length > 0) handle.write(body);
+            handle.end();
+        } catch {
+            settle(failure('ECONNRESET', 'the streaming gateway fetch could not be started'), false);
+        }
+    });
+}
+
+/**
+ * One request, one route, one attempt. The browser arm is literally the existing fetchExternal; the
+ * gateway arm is the streaming wire path when THIS session advertises `fetch`, otherwise the exact
+ * buffered POST of before. A gateway decision without a config is EACCES, never a fallthrough to
+ * the browser, and no decision input is silently dropped between the two gateway arms.
+ */
+function routeFetch(request: FetchArgs, env: Record<string, string>, config: GatewayFetchConfig | null, uplink: WireUplink | null): Promise<unknown> {
     const decision = decideRoute(request, env, config);
     if (decision.mode === 'browser') return fetchExternal(request);
     if (config === null) {
@@ -654,13 +771,14 @@ function routeFetch(request: FetchArgs, env: Record<string, string>, config: Gat
             reason: decision.reason,
         });
     }
-    return fetchGateway(request, config);
+    return uplink !== null ? fetchWire(request, config, uplink) : fetchGateway(request, config);
 }
 
 /** Host operations for the http area. Each one runs on behalf of the calling guest (ctx.pid). */
 export const HTTP_CAPABILITIES: Record<string, CapabilityHandler> = {
-    /** External request: decided once, then the browser's fetch or the gateway's bounded POST. */
-    'http.fetch': (args: FetchArgs, context: CapabilityContext) => routeFetch(args, capabilityEnv(context), gatewayConfigOf(context.services)),
+    /** External request: decided once, then the browser's fetch, the streaming wire or the bounded POST. */
+    'http.fetch': (args: FetchArgs, context: CapabilityContext) => routeFetch(args, capabilityEnv(context),
+        gatewayConfigOf(context.services), streamingUplinkOf(context.services)),
 
     /** A guest http server bound its port on the hub: the container tracks it as a listening server. */
     'http.serverListening': (args, ctx) => {

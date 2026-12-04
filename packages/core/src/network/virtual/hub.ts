@@ -15,8 +15,11 @@
 /// <reference lib="es2021.weakref" />
 import type { Uplink, UplinkStream } from '../uplink/types';
 import type { ListenerEvent, ListenerInfo, ListenerObserver } from './host-http';
+import { attachNicToNetwork, type NicAttachment, type VirtualNic } from './nic';
 /** The same lifecycle types are part of the hub's surface as well as the host-http helper's. */
 export type { ListenerEvent, ListenerInfo, ListenerObserver } from './host-http';
+/** One browser tab's virtual NIC, made and attached explicitly; no caller is required to use one. */
+export type { NicAttachment, NicNameRecord, NicProxyBinding, VirtualNic, VirtualNicSpec } from './nic';
 
 /** Receives events for one owner (a guest process, or the host itself). */
 export interface VirtualSink {
@@ -324,6 +327,15 @@ export class VirtualNetwork {
     /** `name` is one the gateway answers itself: a connect to it goes to the gateway whatever address it was given. */
     markGatewayName(name: string): void {
         this.gatewayNames.add(name.toLowerCase().replace(/\.$/, ''));
+    }
+
+    /**
+     * Attaches one browser tab's NIC: its own names enter the name table at its own address, and a
+     * gateway-minted proxy host is marked as a gateway name. Callers that never attach a NIC keep
+     * the name table, address folding and bind/connect semantics they had.
+     */
+    attachNic(nic: VirtualNic): NicAttachment {
+        return attachNicToNetwork(this, nic);
     }
 
     /** True for a name the container itself answers: the loopback names and the names of its own table. */

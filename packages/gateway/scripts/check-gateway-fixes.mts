@@ -167,12 +167,12 @@ async function main(): Promise<void> {
 	try {
 		const client = await connect(gatewayPort, 'V1 baseline');
 
-		// ---- V3-phantom-frame: FETCH is reserved, not implemented
-		check('V3-phantom-frame: WELCOME advertises no fetch feature', client.welcome !== null && !client.welcome.features.includes('fetch'));
+		// ---- V3-phantom-frame: the FETCH frame is now implemented, but a malformed one is still refused before any dialling
+		check('V3-phantom-frame: WELCOME advertises the fetch feature', client.welcome !== null && client.welcome.features.includes('fetch'));
 		client.send(P.Type.Fetch, 2, JSON.stringify({ method: 'GET', url: 'http://127.0.0.1/' }));
 		await until(() => client.of(2, P.Type.Fail).length > 0, 2000);
 		const refused = client.of(2, P.Type.Fail)[0];
-		check('V3-phantom-frame: an authenticated FETCH frame is refused as Unsupported', refused !== undefined && P.decodeReason(refused.payload).reason === P.Reason.Unsupported);
+		check('V3-phantom-frame: an authenticated malformed FETCH frame is refused as BadRequest', refused !== undefined && P.decodeReason(refused.payload).reason === P.Reason.BadRequest);
 
 		// ---- V1-ports-exhaust + V2-EXPOSE-EADDRINUSE: repeated cycles never exhaust ports
 		let cycles = 0;

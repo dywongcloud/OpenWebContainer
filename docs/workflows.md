@@ -93,12 +93,26 @@ To use a cell at a different path, pass `args.cellPath`; otherwise the parent bu
 (`.claude/workflows/owc-aaa-recursive-swarm.js:99-101`). A nested-cell failure is caught and
 reported as `cellError`, not thrown (`:106-108,:113`).
 
+## Run record
+
+`wf_fd0f8ac9-541` (task `wm3ud24h9`) ran the checked-in parent with seven disjoint READ-ONLY
+research lanes (fetch-wire, fetch-witness, nic-hostname, redis-drivers, cluster, rust-wasm,
+docs-ledger), nested three-lens verification cells (correctness, reproduction, counterexample),
+three design approaches, three judges, and discovery rounds over the published tree `c2f08a46`.
+Its design judges ranked a loopback-ingress design (which leaves `FETCH`/`FETCH_HEAD` RESERVED)
+highest on operability; the shipped implementation instead follows the user's literal request to
+implement those frames on the authenticated wire. No swarm verdict is claimed as an endorsement of
+the shipped route, and no swarm lane edited the implementation tree. Discovery findings about
+playground restart ordering, stale docs anchors and ingress-alias plumbing are research inputs,
+not fixed claims; W13-W15 name the checks that did run. The swarm's journal, not this page, is the
+record of its per-lane tallies.
+
 ## Claim ceiling
 
 These scripts are verification machinery, not a passing gate. The parent logs lane and discovery
-counts (`:120,:193`) and returns verdict tallies (`:216-217`), but this page quotes no run id, no
-`CHECK PASS` line and no browser result; the main thread owns all builds, checks and browser
-witnesses. TLS 1.2, UDP, hosted public exposure, the engine-level ALS/`workStore` invariant and the
+counts (`:120,:193`) and returns verdict tallies (`:216-217`). The Run record above quotes one run
+id for the read-only research swarm, but this page quotes no `CHECK PASS` line and no browser
+result; the main thread owns all builds, checks and browser witnesses. TLS 1.2, UDP, hosted public exposure, the engine-level ALS/`workStore` invariant and the
 `>=95%` corpus finish line remain open (`docs/external-databases.md#not-there-yet`,
 `docs/compatibility.md:28`, `docs/reference/compatibility-notes.md:2039-2043`); none is closed by
 adding a workflow.

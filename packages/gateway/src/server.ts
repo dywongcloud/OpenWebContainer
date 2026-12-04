@@ -3,8 +3,9 @@
  *
  * What it does for a container: opens real TCP connections (after the policy has judged the ADDRESSES a name resolved to, and
  * connecting to the address it approved, never to the name again), answers DNS queries with the host's own resolver, exposes
- * servers the container started behind gateway-minted loopback ports and `<label>.localhost` Host names, and answers one buffered
- * HTTP fetch endpoint. Every stream enforces flow control so a slow reader stalls only its own stream.
+ * servers the container started behind gateway-minted loopback ports and `<label>.localhost` Host names, and answers both a buffered
+ * HTTP fetch endpoint and one streaming HTTP exchange per FETCH/FETCH_HEAD wire stream. Every stream enforces flow control so a slow
+ * reader stalls only its own stream.
  *
  * What it refuses, in order: a Host header it does not serve (DNS rebinding), an Origin that is not the page's own (cross-site
  * WebSocket hijacking), a missing or wrong token, a session beyond the cap; then per stream: a destination the policy does not allow,
@@ -21,6 +22,7 @@ import type { Duplex } from 'node:stream';
 import { WebSocketServer, WebSocket, type RawData } from 'ws';
 import { type AccessOptions, checkRequest, DEFAULT_ALLOWED_HOSTS, isLoopbackPeer, newToken, parseHostHeader, tokenMatches } from './access.js';
 import { executeFetch, type FetchDeps } from './fetch.js';
+import { FetchStream, type FetchSession } from './fetch-stream.js';
 import { CreditBatcher, InboundRegistry, InboundStream, RelayStream, type InboundSession, type PublicBase, type RelayDeps } from './inbound.js';
 import { type Candidate, classifyAddress, Policy, type PolicyOptions } from './policy.js';
 import * as P from './protocol.js';
@@ -58,9 +60,13 @@ export interface Limits {
 	/** Accepted inbound sockets one session, and the whole gateway, may relay at once (also bounded by maxStreamsPerSession). */
 	maxInboundPerSession: number;
 	maxInboundTotal: number;
-	/** How long an odd stream may wait for ACCEPT; how long a half-closed relay may stay open. */
+	/** Half-open relay timeout and the streaming fetch exchange's own bounds. */
 	acceptTimeoutMs: number;
 	halfOpenTimeoutMs: number;
+	/** Live FETCH streams one session may hold, the largest request body each may buffer, and the deadline for a request body that never sends END. */
+	maxFetchStreamsPerSession: number;
+	maxFetchBodyBytes: number;
+	fetchRequestTimeoutMs: number;
 }
 
 export const DEFAULT_LIMITS: Limits = {
@@ -87,6 +93,9 @@ export const DEFAULT_LIMITS: Limits = {
 	maxInboundTotal: 256,
 	acceptTimeoutMs: 10_000,
 	halfOpenTimeoutMs: 30_000,
+	maxFetchStreamsPerSession: 8,
+	maxFetchBodyBytes: P.MAX_FETCH_BODY_BYTES,
+	fetchRequestTimeoutMs: 300_000,
 };
 
 export interface GatewayOptions {
@@ -495,10 +504,11 @@ class ResolveStream implements Stream {
 	}
 }
 
-class Session implements InboundSession {
+class Session implements InboundSession, FetchSession {
 	readonly id = randomBytes(6).toString('hex');
 	private readonly streams = new Map<number, Stream>();
 	private readonly exposureStreams = new Map<number, number>();
+	private fetches = 0;
 	private nextServerId = 1;
 	private resolves = 0;
 	/** Names this session has a lookup outstanding for, with how many callers wait on each: the quota counts names, not callers (a pool of twelve connections to one name is one lookup). */
@@ -529,7 +539,7 @@ class Session implements InboundSession {
 			window: limits.window,
 			maxFrame: limits.maxFrame,
 			maxStreams: limits.maxStreamsPerSession,
-			features: ['tcp', 'dns', 'inbound'],
+			features: ['tcp', 'dns', 'inbound', 'fetch'],
 			policy: gateway.policySummary(),
 			publicBase: this.publicBase,
 		};
@@ -617,6 +627,25 @@ class Session implements InboundSession {
 		};
 	}
 
+	log(event: Record<string, unknown>): void {
+		this.gateway.log(event);
+	}
+
+	/** The policy-judged fetch kernel with THIS session's lookup owner: no per-request global state. */
+	fetchDeps(): FetchDeps {
+		return {
+			policy: this.gateway.policy,
+			resolveForConnect: (host, family, _session, signal) => this.gateway.resolveForConnect(host, family, this, signal),
+			limits: { maxFrame: this.limits.maxFrame, connectTimeoutMs: this.limits.connectTimeoutMs },
+			log: (event) => this.gateway.log(event),
+		};
+	}
+
+	/** Counted in dispatch, released exactly once by the FetchStream on every terminal path. */
+	releaseFetch(): void {
+		this.fetches = Math.max(0, this.fetches - 1);
+	}
+
 	/** The next unused odd id. Odd stream ids count against maxStreamsPerSession like client streams do. */
 	allocateServerStream(): number {
 		if (this.streams.size >= this.limits.maxStreamsPerSession) throw coded('ENOBUFS', 'too many streams in this session');
@@ -701,6 +730,18 @@ class Session implements InboundSession {
 				void stream.start(query).catch((error: unknown) => {
 					this.gateway.log({ event: 'error', session: this.id, detail: messageOf(error) });
 				}).finally(() => { this.resolves--; });
+				return;
+			}
+			case P.Type.Fetch: {
+				if (frame.stream === 0 || frame.stream % 2 !== 0) return this.violation(frame.stream, 'client streams have even ids');
+				if (this.streams.size >= this.limits.maxStreamsPerSession) return this.refuse(frame.stream, P.Reason.Limit, 'too many streams in this session');
+				if (this.fetches >= this.limits.maxFetchStreamsPerSession) return this.refuse(frame.stream, P.Reason.Limit, 'too many streaming fetches in this session');
+				const request = P.decodeFetchRequest(frame.payload);
+				if (request === null) return this.refuse(frame.stream, P.Reason.BadRequest, 'invalid FETCH');
+				const stream = new FetchStream(this, frame.stream);
+				this.streams.set(frame.stream, stream);
+				this.fetches++;
+				stream.start(request);
 				return;
 			}
 			case P.Type.Expose: {
@@ -880,7 +921,7 @@ class GatewayImpl implements Gateway {
 	describe(publicBase?: PublicBase): Record<string, unknown> {
 		return {
 			enabled: true, version: 1, ws: this.path, subprotocol: P.SUBPROTOCOL, tokenSubprotocolPrefix: P.TOKEN_SUBPROTOCOL_PREFIX,
-			window: this.limits.window, aliases: [...this.policy.aliases.keys()], features: ['tcp', 'dns', 'inbound'],
+			window: this.limits.window, aliases: [...this.policy.aliases.keys()], features: ['tcp', 'dns', 'inbound', 'fetch'],
 			publicBase: publicBase ?? this.inbound.publicBaseView(), fetchPath: this.path + '/fetch',
 		};
 	}
@@ -1138,7 +1179,7 @@ class GatewayImpl implements Gateway {
 		};
 	}
 
-	/** Buffered JSON transport. The FETCH/FETCH_HEAD wire frames are RESERVED and NOT implemented. */
+	/** Buffered JSON transport, unchanged for peers that do not use the FETCH/FETCH_HEAD wire path. */
 	private async serveFetch(request: IncomingMessage, response: ServerResponse): Promise<void> {
 		const headers = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Cross-Origin-Resource-Policy': 'same-origin', 'Content-Type': 'application/json' };
 		const answer = (status: number, body: unknown): void => {

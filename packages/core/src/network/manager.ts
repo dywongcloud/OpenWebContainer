@@ -2,6 +2,7 @@ import { HostRequest } from "process/executors/node/modules/network-module";
 import { NodeProcess, Process, ProcessEvent } from "../process";
 import { NetworkStats, ServerStats, ServerType, SocketConnection, VirtualServer } from "./types";
 import { VirtualNetwork } from '../network/virtual/hub';
+import type { NicAttachment, VirtualNic } from './virtual/nic';
 import { attachHostHttp, requestGuestServer, watchGuestServers } from './virtual/host-http';
 
 
@@ -232,6 +233,11 @@ export class NetworkManager {
         if (!tracked || tracked.pid !== pid) return;
         this.unregisterServer(port, 'http');
         this.onServerClose?.(port);
+    }
+
+    /** Attaches one explicitly-owned virtual NIC to this manager's hub; holds no NIC state of its own. */
+    attachNic(nic: VirtualNic): NicAttachment {
+        return this.network.attachNic(nic);
     }
 
     /**

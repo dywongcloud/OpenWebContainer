@@ -3,7 +3,7 @@
  * (optionally) publicly reachable servers through a gateway host. The hub talks to this interface only; GatewayClient (client.ts)
  * is the implementation that speaks owc-gw.v1 to a gateway over one WebSocket.
  */
-import type { Connected, ExposeRequest, Exposed, InboundOpen } from './protocol';
+import type { Connected, ExposeRequest, Exposed, FetchHead, FetchRequest, InboundOpen } from './protocol';
 
 export interface UplinkConfig {
     /** ws:// or wss:// URL of the gateway's WebSocket, path included (for the playground: `ws://localhost:5173/__owc/gateway`). */
@@ -48,6 +48,34 @@ export interface UplinkStream {
     readonly queued: number;
 }
 
+/**
+ * One streaming HTTP exchange on a FETCH wire stream. FETCH_HEAD arrives before any response DATA;
+ * END and then CLOSE(Ok) terminate a successful exchange, FAIL an unsuccessful one. `consumed`
+ * grants the gateway CREDIT for response bytes the owner has taken, and the window bounds what
+ * the gateway may have in flight on this one stream.
+ */
+export interface UplinkFetchHandlers {
+    onHead(head: FetchHead): void;
+    onData(bytes: Uint8Array): void;
+    onEnd(): void;
+    /** Exactly once, last. `error` is set when the exchange ended badly. */
+    onClose(error?: UplinkError): void;
+    onDrain?(): void;
+}
+
+export interface UplinkFetch {
+    /** Queues request-body bytes; sent as DATA frames when the gateway grants credit. The array must not be reused. */
+    write(bytes: Uint8Array): void;
+    /** Half close of the request body: END is sent after everything written before it. */
+    end(): void;
+    /** Abandons the exchange with CLOSE; `reset` aborts it instead. The owner asked for it, so onClose is not called. */
+    destroy(reset?: boolean): void;
+    /** The owner took `bytes` of response DATA: the gateway may send that much more. */
+    consumed(bytes: number): void;
+    /** Request-body bytes written that have not gone out yet (waiting for credit). */
+    readonly queued: number;
+}
+
 /** An inbound stream already has its peer: the gateway opened it, so CONNECTED is never sent for it. */
 export type UplinkInboundHandlers = Omit<UplinkStreamHandlers, 'onConnected'>;
 
@@ -79,8 +107,12 @@ export interface Uplink {
     connect(host: string, port: number, family: 0 | 4 | 6, handlers: UplinkStreamHandlers): UplinkStream;
     /** Resolves `name` with the gateway's resolver. `rrtype` 0 asks for addresses; others are DNS type numbers (1 A, 28 AAAA, 33 SRV, 16 TXT, ...). */
     resolve(name: string, rrtype: number): Promise<unknown>;
+    /** Opens one streaming HTTP exchange on a FETCH stream. Returns at once; the outcome arrives on `handlers`. */
+    fetch(request: FetchRequest, handlers: UplinkFetchHandlers): UplinkFetch;
     /** False while the gateway is known to be unreachable, so callers can fall back to what they did before. */
     available(): boolean;
+    /** The features the current WELCOME advertised; an empty list before the first session opened. */
+    features?(): readonly string[];
     close(): void;
     /** Asks the gateway to expose one container port. Only kind and targetPort are sent; the gateway mints every address, port, label and id. */
     expose(request: ExposeRequest, handlers: UplinkExposureHandlers): Promise<UplinkExposure>;

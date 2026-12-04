@@ -17,6 +17,7 @@ import * as P from './protocol';
 import type {
     Uplink, UplinkConfig, UplinkError, UplinkStream, UplinkStreamHandlers,
     UplinkInbound, UplinkInboundHandlers, UplinkExposure, UplinkExposureHandlers,
+    UplinkFetch, UplinkFetchHandlers,
 } from './types';
 
 interface SocketLike {
@@ -94,6 +95,13 @@ function validExposureHandlers(value: unknown): value is UplinkExposureHandlers 
     if (value === null || typeof value !== 'object') return false;
     const handlers = value as Partial<UplinkExposureHandlers>;
     return typeof handlers.onInbound === 'function' && typeof handlers.onExposed === 'function' && typeof handlers.onClose === 'function';
+}
+
+function validFetchHandlers(value: unknown): value is UplinkFetchHandlers {
+    if (value === null || typeof value !== 'object') return false;
+    const handlers = value as Partial<UplinkFetchHandlers>;
+    return typeof handlers.onHead === 'function' && typeof handlers.onData === 'function'
+        && typeof handlers.onEnd === 'function' && typeof handlers.onClose === 'function';
 }
 
 function validInboundHandlers(value: unknown): value is UplinkInboundHandlers {
@@ -271,6 +279,44 @@ class RefusedStream implements UplinkStream {
     consumed(): void {}
 }
 
+/** One FETCH exchange: a Stream for the request-body pump plus the response's credit and terminal events. */
+interface FetchState {
+    readonly id: number;
+    readonly stream: Stream;
+    readonly request: P.FetchRequest;
+    readonly handlers: UplinkFetchHandlers;
+    head: P.FetchHead | null;
+    /** Response DATA the owner has not yet taken: the gateway may never have more than the window in flight. */
+    unconsumed: number;
+    settled: boolean;
+}
+
+/** The owner's capability for one FETCH exchange; the byte pump is the same Stream a TCP relay uses. */
+class FetchHandle implements UplinkFetch {
+    constructor(private readonly client: GatewayClient, private readonly state: FetchState) {}
+    get queued(): number { return this.state.stream.queued; }
+    write(bytes: Uint8Array): void { this.state.stream.write(bytes); }
+    end(): void { this.state.stream.end(); }
+    destroy(reset = false): void { this.client.abandonFetch(this.state, reset); }
+    consumed(bytes: number): void {
+        const granted = Math.min(bytes, this.state.unconsumed);
+        this.state.unconsumed -= granted;
+        if (granted > 0) this.state.stream.consumed(granted);
+    }
+}
+
+/** A FETCH that cannot even be allocated still reports exactly one close, as any other stream does. */
+class RefusedFetch implements UplinkFetch {
+    readonly queued = 0;
+    constructor(handlers: UplinkFetchHandlers, error: UplinkError) {
+        queueMicrotask(() => { invoke(() => handlers.onClose(error)); });
+    }
+    write(): void {}
+    end(): void {}
+    destroy(): void {}
+    consumed(): void {}
+}
+
 interface Desire {
     readonly id: number;
     readonly request: { kind: 'tcp' | 'http'; targetPort: number };
@@ -339,6 +385,7 @@ export class GatewayClient implements Uplink {
     private reconnectSeq = 0;
     private welcome: P.Welcome | null = null;
     private readonly streams = new Map<number, Stream>();
+    private readonly fetchStreams = new Map<number, FetchState>();
     private readonly queries = new Map<number, { resolve(value: unknown): void; reject(error: UplinkError): void }>();
     /** One even control stream per exposure request in this session, keyed by that stream's id. */
     private readonly controls = new Map<number, ControlState>();
@@ -372,6 +419,11 @@ export class GatewayClient implements Uplink {
 
     available(): boolean {
         return !this.closed && Date.now() >= this.retryAt;
+    }
+
+    /** What the current WELCOME advertised; empty until a session opens and after it is lost. */
+    features(): readonly string[] {
+        return this.welcome?.features ?? [];
     }
 
     /** What the gateway announced when the session opened (null before the first connection). */
@@ -413,6 +465,140 @@ export class GatewayClient implements Uplink {
         });
         promise.catch(() => {});
         return promise;
+    }
+
+    /**
+     * One streaming HTTP exchange on a FETCH wire stream. The request is validated against the
+     * SAME decoder the gateway uses, so an invalid shape never reaches the wire; the outcome
+     * arrives on handlers (FETCH_HEAD, DATA, END, then one close).
+     */
+    fetch(request: P.FetchRequest, handlers: UplinkFetchHandlers): UplinkFetch {
+        if (!validFetchHandlers(handlers as unknown)) return new RefusedFetch({ onHead: () => {}, onData: () => {}, onEnd: () => {}, onClose: () => {} }, { code: 'EINVAL', message: 'a streaming fetch needs handlers' });
+        const refused = (error: UplinkError): UplinkFetch => new RefusedFetch(handlers, error);
+        if (this.closed) return refused({ code: 'ECONNRESET', message: 'the gateway client was closed' });
+        let text: string;
+        try { text = JSON.stringify(request); } catch { return refused({ code: 'EINVAL', message: 'the streaming fetch request could not be serialized' }); }
+        let encoded: Uint8Array;
+        try { encoded = new TextEncoder().encode(text); } catch { return refused({ code: 'EINVAL', message: 'the streaming fetch request could not be encoded' }); }
+        const clean = P.decodeFetchRequest(encoded);
+        if (clean === null) return refused({ code: 'EINVAL', message: 'the streaming fetch request has an invalid shape' });
+        const id = this.allocate();
+        if (id === null) return refused({ code: 'ENOBUFS', message: 'too many streams through the gateway' });
+        const stream = new Stream(id, '', 0, 0, null, this);
+        const state: FetchState = { id, stream, request: clean, handlers, head: null, unconsumed: 0, settled: false };
+        this.streams.set(id, stream);
+        this.fetchStreams.set(id, state);
+        void this.startFetch(state, text);
+        return new FetchHandle(this, state);
+    }
+
+    /** The owner gave up on a FETCH exchange: one CLOSE, no close callback. */
+    abandonFetch(state: FetchState, reset = false): void {
+        if (state.settled) return;
+        state.settled = true;
+        this.fetchStreams.delete(state.id);
+        this.abandon(state.stream, reset);
+    }
+
+    private async startFetch(state: FetchState, text: string): Promise<void> {
+        try {
+            await this.ready();
+        } catch (error) {
+            this.settleFetch(state, error as UplinkError);
+            return;
+        }
+        if (state.settled) return;
+        const welcome = this.welcome;
+        if (welcome === null || !welcome.features.includes('fetch')) {
+            this.settleFetch(state, { code: 'ENOTSUP', message: 'the gateway does not advertise a streaming fetch feature' });
+            return;
+        }
+        state.stream.state = 'open';
+        state.stream.sendCredit = welcome.window;
+        this.sendFrame(P.Type.Fetch, state.id, text);
+        /* Bytes written before the session was ready wait in the same queue as a TCP relay's. */
+        state.stream.pump();
+    }
+
+    /** Exactly one terminal close callback for a FETCH exchange, after its stream is retired. */
+    private settleFetch(state: FetchState, error?: UplinkError): void {
+        if (state.settled) return;
+        state.settled = true;
+        this.fetchStreams.delete(state.id);
+        this.finish(state.stream, error);
+        invoke(() => state.handlers.onClose(error));
+    }
+
+    private failFetch(state: FetchState, error: UplinkError, reset: boolean): void {
+        if (state.settled) return;
+        this.sendFrame(P.Type.Close, state.id, P.encodeReason(reset ? P.Reason.Reset : P.Reason.Protocol, error.message));
+        this.settleFetch(state, error);
+    }
+
+    private receiveFetch(state: FetchState, frame: P.Frame): void {
+        if (state.settled) return;
+        switch (frame.type) {
+            case P.Type.FetchHead: {
+                const head = P.decodeFetchHead(frame.payload);
+                if (head === null || state.head !== null) {
+                    this.failFetch(state, { code: 'EPROTO', message: 'the gateway sent an invalid fetch head' }, true);
+                    return;
+                }
+                state.head = head;
+                if (!invoke(() => state.handlers.onHead(head))) {
+                    this.failFetch(state, handlerFailure('a fetch handler failed'), true);
+                }
+                return;
+            }
+            case P.Type.Data: {
+                if (state.head === null || frame.payload.length > this.maxFrame
+                    || state.unconsumed + frame.payload.length > (this.welcome?.window ?? 65536)) {
+                    this.failFetch(state, { code: 'EPROTO', message: 'more response data in flight than the window granted' }, true);
+                    return;
+                }
+                state.unconsumed += frame.payload.length;
+                if (!invoke(() => state.handlers.onData(frame.payload))) {
+                    this.failFetch(state, handlerFailure('a fetch handler failed'), true);
+                }
+                return;
+            }
+            case P.Type.Credit: {
+                const granted = P.decodeCredit(frame.payload);
+                if (state.stream.sendCredit + granted > (this.welcome?.window ?? 65536)) {
+                    this.failFetch(state, { code: 'EPROTO', message: 'credit above the window' }, true);
+                    return;
+                }
+                state.stream.sendCredit += granted;
+                state.stream.pump();
+                return;
+            }
+            case P.Type.End: {
+                if (state.head === null) {
+                    this.failFetch(state, { code: 'EPROTO', message: 'end before the fetch head' }, true);
+                    return;
+                }
+                if (!invoke(() => state.handlers.onEnd())) {
+                    this.failFetch(state, handlerFailure('a fetch handler failed'), true);
+                    return;
+                }
+                this.sendFrame(P.Type.Close, state.id, P.encodeReason(P.Reason.Ok, ''));
+                this.settleFetch(state);
+                return;
+            }
+            case P.Type.Close: {
+                const { reason, detail } = P.decodeReason(frame.payload);
+                const clean = reason === P.Reason.Ok || reason === P.Reason.Voluntary;
+                this.settleFetch(state, clean ? undefined : errorFor(reason, detail, 'the fetch was closed by the gateway'));
+                return;
+            }
+            case P.Type.Fail: {
+                const { reason, detail } = P.decodeReason(frame.payload);
+                this.settleFetch(state, errorFor(reason, detail, 'the fetch could not be completed'));
+                return;
+            }
+            default:
+                return;
+        }
     }
 
     close(): void {
@@ -485,12 +671,12 @@ export class GatewayClient implements Uplink {
 
     /** Even ids are never reused while a stream, query or control still holds them. */
     private allocate(): number | null {
-        const limit = this.streams.size + this.queries.size + this.controls.size + 1;
+        const limit = this.streams.size + this.fetchStreams.size + this.queries.size + this.controls.size + 1;
         for (let attempt = 0; attempt <= limit; attempt++) {
             const id = this.nextId;
             this.nextId += 2;
             if (this.nextId > 0xfffffffe) this.nextId = 2;
-            if (id !== 0 && !this.streams.has(id) && !this.queries.has(id) && !this.controls.has(id)) return id;
+            if (id !== 0 && !this.streams.has(id) && !this.fetchStreams.has(id) && !this.queries.has(id) && !this.controls.has(id)) return id;
         }
         return null;
     }
@@ -628,6 +814,7 @@ export class GatewayClient implements Uplink {
         const streams = [...this.streams.values()];
         this.streams.clear();
         for (const stream of streams) this.finish(stream, error, false);
+        for (const state of [...this.fetchStreams.values()]) this.settleFetch(state, error);
         const queries = [...this.queries.values()];
         this.queries.clear();
         for (const query of queries) query.reject(error);
@@ -1016,6 +1203,8 @@ export class GatewayClient implements Uplink {
         if (frame.type === P.Type.Inbound) { this.receiveInbound(frame); return; }
         const control = this.controls.get(frame.stream);
         if (control !== undefined) { this.receiveControl(control, frame); return; }
+        const fetch = this.fetchStreams.get(frame.stream);
+        if (fetch !== undefined) { this.receiveFetch(fetch, frame); return; }
         const query = this.queries.get(frame.stream);
         if (query !== undefined) {
             if (frame.type === P.Type.Resolved) {

@@ -2294,6 +2294,9 @@ BF['cluster'] = function () {
   cluster.schedulingPolicy = 2;
   cluster.SCHED_NONE = 1;
   cluster.SCHED_RR = 2;
+  /* Host node 24 exports the class of a cluster worker as 'Worker'; 'worker' is the instance
+     a worker process reads as its own. The historical lower-case key stays where it is. */
+  cluster.Worker = Child;
   cluster.worker = undefined;
   cluster.setupPrimary = function (settings) {
     Object.assign(cluster.settings, settings || {});
